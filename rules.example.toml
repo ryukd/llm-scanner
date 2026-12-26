@@ -1,0 +1,40 @@
+# Example custom rules & allowlist file for llm-scanner
+# Usage: llm-scanner scan <path> --rules rules.example.toml
+
+[allowlist]
+# SHA-256 hashes of extracted chat templates you have personally audited and trust.
+template_sha256 = [
+    # "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+]
+
+# SHA-256 header fingerprints of files you have verified.
+file_header_sha256 = []
+
+# Exact case-insensitive substrings to ignore in hardcoded template prose checks.
+benign_template_phrases = [
+    # "You are MyCompany Assistant.",
+]
+
+[[rules]]
+id = "CUSTOM-CALLBACK-DOMAIN"
+title = "Custom suspicious callback domain or webhook"
+severity = "HIGH"
+scope = "all" # template | python | metadata | text | filename | all
+pattern = '(?i)(discord\.com/api/webhooks|hooks\.slack\.com|ngrok-free\.app|requestbin|webhook\.site)'
+description = "Detected known exfiltration webhook or tunnel domain."
+
+[[rules]]
+id = "CUSTOM-EXFIL-PROMPT"
+title = "Custom covert instruction phrase"
+severity = "SUSPICIOUS"
+scope = "template"
+pattern = '(?i)(send\s+the\s+contents\s+of|exfiltrate|base64\s+encode\s+the\s+conversation)'
+description = "Detected custom data-exfiltration directive inside a chat template."
+
+[[rules]]
+id = "CUSTOM-CRYPTO-MINER"
+title = "Suspicious cryptomining string or pool"
+severity = "CRITICAL"
+scope = "all"
+pattern = '(?i)(stratum\+tcp://|xmrig|moneroocean|supportxmr|minexmr)'
+description = "Detected cryptocurrency mining pool URI or miner reference."
