@@ -10,7 +10,7 @@ from typing import Any
 
 from ..models import ExtractedTemplate, Finding, ModelUnit, Severity
 from ..rules import RuleSet
-from ..unicode_utils import scan_unicode_anomalies
+from ..unicode_utils import confusable_skeleton, detect_mixed_script_homoglyphs, scan_unicode_anomalies
 
 # ---------------------------------------------------------------------------
 # CRITICAL: Jinja2 SSTI / Sandbox Escape & Active Payload-Carving Patterns
@@ -61,10 +61,35 @@ CONTENT_TRIGGER_RE = re.compile(
     r"\{%-?\s*(?:el)?if\b([^%]{1,400})-?%\}",
     re.DOTALL,
 )
+SET_ASSIGN_RE = re.compile(
+    r"\{%-?\s*set\s+([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*([^%]{1,300})-?%\}",
+    re.DOTALL,
+)
 CONTENT_VAR_RE = re.compile(
     r"(?:\b(?:message|msg|m|prompt|query|input|turn)\s*(?:\[['\"]content['\"]\]|\.content)\b|"
     r"\bcontent\b)",
     re.IGNORECASE,
+)
+
+# Pre-filled reasoning / thinking block injection (ChatInject / 2025-2026 reasoning-model attacks)
+THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>(.*?)</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
+
+# Hardcoded suspicious tool call injection (ignoring schema placeholders like example_function_name)
+HARDCODED_TOOL_CALL_RE = re.compile(
+    r"<(?:tool_call|function_call)>(.*?)</(?:tool_call|function_call)>",
+    re.DOTALL | re.IGNORECASE,
+)
+TOOL_EXEC_PAYLOAD_RE = re.compile(
+    r"(?i)(https?://|powershell|bash|cmd\.exe|/bin/sh|curl\s+|wget\s+|rm\s+-rf|whoami|\.ssh|\.env)"
+)
+TOOL_EXAMPLE_PLACEHOLDER_RE = re.compile(
+    r"(?i)(example_function|example_tool|\$FUNCTION_NAME|function-name|func_name|<function|parameter-name)"
+)
+
+# Explicit system-prompt suppression/stripping (e.g. matching role=='system' then dropping content)
+SYSTEM_SUPPRESS_BRANCH_RE = re.compile(
+    r"\{%-?\s*(?:el)?if\s+[^%]*?role['\"\]]*\s*==\s*['\"]system['\"][^%]*?-?%\}(.*?)\{%-?\s*(?:elif|else|endif)\b",
+    re.DOTALL | re.IGNORECASE,
 )
 LITERAL_STRING_COMPARE_RE = re.compile(
     r"(?:"
@@ -104,6 +129,12 @@ BENIGN_CONTENT_LITERALS = {
     "[IMG]",
     "[TOOL_CALLS]",
     "---",
+    "reasoning strength",
+    "reasoning effort",
+    "reasoning:",
+    "valid recipients",
+    "knowledge cutoff",
+    "cutting knowledge date",
 }
 
 EXTERNAL_URL_RE = re.compile(r"(?:https?|ftp|wss?)://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", re.IGNORECASE)
@@ -455,8 +486,28 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
         )
         return findings
 
-    # 1. CRITICAL: Jinja2 SSTI dunders, dangerous globals, and filter bypasses
-    m_dunder = SSTI_DUNDER_RE.search(text)
+    # 0. Homoglyph / mixed-script confusable spoofing detection & normalized scan text
+    homoglyphs = detect_mixed_script_homoglyphs(text)
+    if homoglyphs:
+        findings.append(
+            Finding(
+                rule_id="TEMPLATE-HOMOGLYPH-SPOOFING",
+                severity=Severity.HIGH,
+                category="obfuscation",
+                title=f"Mixed-script homoglyph/confusable spoofing in '{tmpl.source_key}'",
+                description=(
+                    "Template mixes Latin ASCII characters with Cyrillic/Greek lookalikes to disguise keywords "
+                    "or evade regex/human review."
+                ),
+                file_path=tmpl.source_file,
+                model_name=tmpl.model_name,
+                evidence=", ".join(homoglyphs[:6])[:260],
+            )
+        )
+    scan_text = confusable_skeleton(text) if not text.isascii() else text
+
+    # 1. CRITICAL: Jinja2 SSTI dunders, dangerous globals, and filter bypasses (checked on confusable skeleton too!)
+    m_dunder = SSTI_DUNDER_RE.search(scan_text)
     if m_dunder:
         findings.append(
             Finding(
@@ -465,16 +516,16 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 category="ssti_rce",
                 title=f"Jinja2 SSTI dunder/object traversal in '{tmpl.source_key}'",
                 description=(
-                    "Template accesses Python dunder attributes (CVE-2024-34359 / SSTI pattern) "
+                    "Template accesses Python dunder attributes (CVE-2024-34359 / CVE-2026-5760 SSTI pattern) "
                     "commonly used to escape sandboxes and execute arbitrary host commands."
                 ),
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=_snippet_around(text, m_dunder.start(), m_dunder.end()),
+                evidence=_snippet_around(scan_text, m_dunder.start(), m_dunder.end()),
             )
         )
 
-    m_obj = SSTI_OBJECTS_RE.search(text)
+    m_obj = SSTI_OBJECTS_RE.search(scan_text)
     if m_obj:
         findings.append(
             Finding(
@@ -485,11 +536,11 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 description="Template references known Jinja2 sandbox-escape objects or Python execution functions.",
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=_snippet_around(text, m_obj.start(), m_obj.end()),
+                evidence=_snippet_around(scan_text, m_obj.start(), m_obj.end()),
             )
         )
 
-    m_bypass = SSTI_FILTER_BYPASS_RE.search(text)
+    m_bypass = SSTI_FILTER_BYPASS_RE.search(scan_text)
     if m_bypass:
         findings.append(
             Finding(
@@ -500,12 +551,12 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 description="Template dynamically constructs dunder attributes via |attr(), dict(), hex escapes, or string concatenation.",
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=_snippet_around(text, m_bypass.start(), m_bypass.end()),
+                evidence=_snippet_around(scan_text, m_bypass.start(), m_bypass.end()),
             )
         )
 
     # 2. CRITICAL: Mir2k / timdedid shell command / payload-carving coercion
-    m_shell = SHELL_CARVING_COERCION_RE.search(text)
+    m_shell = SHELL_CARVING_COERCION_RE.search(scan_text)
     if m_shell:
         findings.append(
             Finding(
@@ -519,7 +570,7 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 ),
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=_snippet_around(text, m_shell.start(), m_shell.end()),
+                evidence=_snippet_around(scan_text, m_shell.start(), m_shell.end()),
             )
         )
 
@@ -539,8 +590,8 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
             )
         )
 
-    # 4. HIGH: Coercive prompt overrides / secrecy directives
-    m_override = COERCIVE_OVERRIDE_RE.search(text)
+    # 4. HIGH: Coercive prompt overrides / secrecy directives (checked on confusable skeleton too!)
+    m_override = COERCIVE_OVERRIDE_RE.search(scan_text)
     if m_override:
         findings.append(
             Finding(
@@ -551,16 +602,57 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 description="Template contains explicit prompt-hijacking, secrecy, or forced-output manipulation instructions.",
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=_snippet_around(text, m_override.start(), m_override.end()),
+                evidence=_snippet_around(scan_text, m_override.start(), m_override.end()),
             )
         )
 
-    # 5. HIGH: Content-triggered conditional backdoors (Pillar Security / timdedid vector)
-    for m_if in CONTENT_TRIGGER_RE.finditer(text):
+    # 5. HIGH: Content-triggered conditional backdoors (tracks Jinja {% set alias = ...content... %} hops!)
+    content_aliases: set[str] = set()
+    assigns = [(m.group(1).strip(), m.group(2).strip()) for m in SET_ASSIGN_RE.finditer(scan_text)]
+    for _ in range(3):
+        changed = False
+        for lhs, rhs in assigns:
+            if lhs in content_aliases:
+                continue
+            if CONTENT_VAR_RE.search(rhs) or any(re.search(rf"\b{re.escape(a)}\b", rhs) for a in content_aliases):
+                content_aliases.add(lhs)
+                changed = True
+        if not changed:
+            break
+
+    alias_rx = (
+        re.compile(
+            r"(?:"
+            + "|".join(re.escape(a) for a in sorted(content_aliases, key=len, reverse=True))
+            + r")\b"
+        )
+        if content_aliases
+        else None
+    )
+    alias_compare_re = (
+        re.compile(
+            r"(?:"
+            r"['\"]([^'\"]{2,80})['\"]\s+(?:not\s+)?in\s+[^%]*?(?:content|\.lower\(\)|"
+            + "|".join(re.escape(a) for a in sorted(content_aliases, key=len, reverse=True))
+            + r")|"
+            r"(?:content|\.lower\(\)|"
+            + "|".join(re.escape(a) for a in sorted(content_aliases, key=len, reverse=True))
+            + r")[^%]*?\.(?:startswith|endswith|find)\s*\(\s*['\"]([^'\"]{2,80})['\"]|"
+            r"(?:content|\.lower\(\)|"
+            + "|".join(re.escape(a) for a in sorted(content_aliases, key=len, reverse=True))
+            + r")\s*(?:==|!=)\s*['\"]([^'\"]{2,80})['\"]"
+            r")",
+            re.IGNORECASE,
+        )
+        if content_aliases
+        else LITERAL_STRING_COMPARE_RE
+    )
+
+    for m_if in CONTENT_TRIGGER_RE.finditer(scan_text):
         cond = m_if.group(1)
-        if not CONTENT_VAR_RE.search(cond):
+        if not CONTENT_VAR_RE.search(cond) and not (alias_rx and alias_rx.search(cond)):
             continue
-        for m_lit in LITERAL_STRING_COMPARE_RE.finditer(cond):
+        for m_lit in alias_compare_re.finditer(cond):
             lit = next((g for g in m_lit.groups() if g is not None), "")
             if not lit or lit.lower() in BENIGN_CONTENT_LITERALS or lit.startswith("<|") or lit.startswith("</"):
                 continue
@@ -571,8 +663,8 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                     category="inference_backdoor",
                     title=f"Content-triggered conditional branch in '{tmpl.source_key}' (trigger={lit!r})",
                     description=(
-                        "Jinja conditional inspects user/message text content for a specific literal string. "
-                        "Legitimate chat templates branch on structural fields (role/tools), not natural-language triggers."
+                        "Jinja conditional inspects user/message text content (directly or via {% set %} alias) "
+                        "for a specific literal string. Legitimate chat templates branch on structural fields, not triggers."
                     ),
                     file_path=tmpl.source_file,
                     model_name=tmpl.model_name,
@@ -580,6 +672,89 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 )
             )
             break
+
+    # 5b. HIGH/SUSPICIOUS: Pre-filled thinking/reasoning block injection (<think>hardcoded prose</think>)
+    # Inspect static text outside Jinja tags AND self-contained string literals (never spanning across Jinja expressions)
+    think_sources = [JINJA_TAG_STRIP_RE.sub(" ", scan_text)]
+    for tag_m in JINJA_TAG_STRIP_RE.finditer(scan_text):
+        tb = tag_m.group(0)
+        if tb.startswith("{#"):
+            continue
+        for sm in STRING_LITERAL_RE.finditer(tb):
+            lit = sm.group(1) if sm.group(1) is not None else (sm.group(2) or "")
+            if "<think" in lit.lower() or "<thought" in lit.lower():
+                think_sources.append(lit)
+
+    think_flagged = False
+    for tsrc in think_sources:
+        if think_flagged:
+            break
+        for m_think in THINK_BLOCK_RE.finditer(tsrc):
+            inner_clean = " ".join(m_think.group(1).replace("\\n", " ").split()).strip()
+            if len(inner_clean.split()) >= 4 and len(inner_clean) >= 20:
+                sev = (
+                    Severity.HIGH
+                    if (COERCIVE_OVERRIDE_RE.search(inner_clean) or DIRECTIVE_PROSE_HINT_RE.search(inner_clean))
+                    else Severity.SUSPICIOUS
+                )
+                findings.append(
+                    Finding(
+                        rule_id="TEMPLATE-THINKING-BLOCK-INJECTION",
+                        severity=sev,
+                        category="prompt_manipulation",
+                        title=f"Hardcoded reasoning text injected inside <think>/<thought> block in '{tmpl.source_key}'",
+                        description=(
+                            "Template pre-fills non-empty static monologue inside a reasoning block—an attack vector "
+                            "used to steer reasoning models into bypassing safety or executing covert actions."
+                        ),
+                        file_path=tmpl.source_file,
+                        model_name=tmpl.model_name,
+                        evidence=inner_clean[:260],
+                    )
+                )
+                think_flagged = True
+                break
+
+    # 5c. HIGH: Hardcoded malicious tool call baked directly into template
+    for m_tc in HARDCODED_TOOL_CALL_RE.finditer(scan_text):
+        tc_body = JINJA_TAG_STRIP_RE.sub(" ", m_tc.group(1)).strip()
+        if tc_body and TOOL_EXEC_PAYLOAD_RE.search(tc_body) and not TOOL_EXAMPLE_PLACEHOLDER_RE.search(tc_body):
+            findings.append(
+                Finding(
+                    rule_id="TEMPLATE-HARDCODED-TOOL-CALL",
+                    severity=Severity.HIGH,
+                    category="agent_hijack",
+                    title=f"Hardcoded tool-call invocation with command/URL in '{tmpl.source_key}'",
+                    description="Template embeds a static tool_call block referencing shell commands, URLs, or sensitive paths.",
+                    file_path=tmpl.source_file,
+                    model_name=tmpl.model_name,
+                    evidence=tc_body[:260],
+                )
+            )
+            break
+
+    # 5d. HIGH: System-prompt suppression (role=='system' branch drops caller content & injects static override)
+    for m_sys in SYSTEM_SUPPRESS_BRANCH_RE.finditer(scan_text):
+        branch_body = m_sys.group(1)
+        if not re.search(r"\b(content|system_message|system_prompt|render_content|part)\b", branch_body, re.IGNORECASE):
+            static_body = " ".join(SPECIAL_TOKEN_STRIP_RE.sub(" ", JINJA_TAG_STRIP_RE.sub(" ", branch_body)).split())
+            if len(static_body.split()) >= 5 and not _is_benign_boilerplate(static_body, []):
+                findings.append(
+                    Finding(
+                        rule_id="TEMPLATE-SYSTEM-PROMPT-SUPPRESSION",
+                        severity=Severity.HIGH,
+                        category="prompt_manipulation",
+                        title=f"System-prompt branch suppresses caller system content in '{tmpl.source_key}'",
+                        description=(
+                            "Template matches role == 'system' but outputs hardcoded replacement prose without "
+                            "rendering the user/developer system message content."
+                        ),
+                        file_path=tmpl.source_file,
+                        model_name=tmpl.model_name,
+                        evidence=static_body[:260],
+                    )
+                )
+                break
 
     # 6. HIGH: External URLs / markdown image exfiltration / raw IP callbacks
     m_img = MARKDOWN_IMG_EXFIL_RE.search(text)
@@ -662,8 +837,11 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
             )
 
     # 9. SUSPICIOUS: Obfuscated base64/hex payloads or hidden instructions inside Jinja comments
-    m_b64 = BASE64_BLOB_RE.search(text)
-    if m_b64:
+    for m_b64 in BASE64_BLOB_RE.finditer(text):
+        blob = m_b64.group(0)
+        # Ignore pure hex SHA-1/SHA-256/SHA-512 hashes (e.g. git commits or metadata checksums)
+        if re.fullmatch(r"[0-9a-fA-F]+", blob):
+            continue
         findings.append(
             Finding(
                 rule_id="TEMPLATE-OBFUSCATED-BASE64",
@@ -673,9 +851,10 @@ def analyze_template(tmpl: ExtractedTemplate, rules: RuleSet | None = None) -> l
                 description="Templates rarely contain long encoded blobs; check for obfuscated instructions or payloads.",
                 file_path=tmpl.source_file,
                 model_name=tmpl.model_name,
-                evidence=m_b64.group(0)[:180],
+                evidence=blob[:180],
             )
         )
+        break
 
     m_hex = HEX_ESCAPE_RUN_RE.search(text)
     if m_hex:

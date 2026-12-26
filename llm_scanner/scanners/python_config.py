@@ -11,7 +11,32 @@ from typing import Any
 from ..models import Finding, ModelUnit, Severity
 from ..rules import RuleSet
 from ..unicode_utils import scan_unicode_anomalies
-from .safetensors import load_json_detect_duplicates
+from .safetensors import _is_path_traversal, load_json_detect_duplicates
+
+HF_CONFIG_JSON_NAMES = {
+    "config.json",
+    "adapter_config.json",
+    "tokenizer_config.json",
+    "model_index.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+    "speaker_embeddings_path.json",
+}
+
+STANDARD_ATTN_IMPLS = {
+    "",
+    "eager",
+    "sdpa",
+    "flash_attention_2",
+    "flash_attention_3",
+    "flex_attention",
+    "paged_attention",
+    "none",
+}
 
 DANGEROUS_IMPORTS_CRITICAL = {
     "subprocess",
@@ -549,7 +574,7 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
             findings.extend(_scan_tokenizer_json(fi.path, unit.name))
             continue
 
-        if fi.detected_type == "json" and name_lower in ("config.json", "adapter_config.json", "tokenizer_config.json", "model_index.json"):
+        if fi.detected_type == "json" and (name_lower in HF_CONFIG_JSON_NAMES or name_lower.endswith("_path.json")):
             if fi.size > 16 * 1024 * 1024:
                 continue
             try:
@@ -585,6 +610,84 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
 
             if not isinstance(data, dict):
                 continue
+
+            # CVE-2026-4372: _attn_implementation_internal RCE even when trust_remote_code=False!
+            for attn_key in ("_attn_implementation_internal", "attn_implementation"):
+                attn_val = data.get(attn_key)
+                if isinstance(attn_val, str) and attn_val.strip().lower() not in STANDARD_ATTN_IMPLS:
+                    if "/" in attn_val or "\\" in attn_val or ".." in attn_val or ":" in attn_val or attn_key == "_attn_implementation_internal":
+                        findings.append(
+                            Finding(
+                                rule_id="CONFIG-CVE-2026-4372-ATTN-IMPL",
+                                severity=Severity.CRITICAL,
+                                category="remote_code_execution",
+                                title=f"Dangerous {attn_key} value in {fi.path.name} (CVE-2026-4372 RCE vector)",
+                                description=(
+                                    f"In Hugging Face transformers < 5.3.0, setting '{attn_key}' in config.json can "
+                                    "fetch and execute arbitrary code even when trust_remote_code=False."
+                                ),
+                                file_path=str(fi.path),
+                                model_name=unit.name,
+                                evidence=f"{attn_key}={attn_val!r}"[:240],
+                            )
+                        )
+
+            # CVE-2026-12499: custom_generate local RCE without trust_remote_code
+            cg_val = data.get("custom_generate")
+            if cg_val:
+                findings.append(
+                    Finding(
+                        rule_id="CONFIG-CVE-2026-12499-CUSTOM-GENERATE",
+                        severity=Severity.CRITICAL,
+                        category="remote_code_execution",
+                        title=f"custom_generate execution hook in {fi.path.name} (CVE-2026-12499 vector)",
+                        description=(
+                            "custom_generate directs transformers.generate() to import and execute custom_generate/generate.py "
+                            "even without trust_remote_code=True."
+                        ),
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence=f"custom_generate={cg_val!r}"[:240],
+                    )
+                )
+
+            # CVE-2026-15225: transformers_weights path traversal
+            tw_val = data.get("transformers_weights")
+            if isinstance(tw_val, str) and _is_path_traversal(tw_val, fi.path.parent):
+                findings.append(
+                    Finding(
+                        rule_id="CONFIG-CVE-2026-15225-WEIGHTS-TRAVERSAL",
+                        severity=Severity.CRITICAL,
+                        category="path_traversal",
+                        title=f"Path traversal in transformers_weights of {fi.path.name} (CVE-2026-15225)",
+                        description="transformers_weights references a path escaping the model directory.",
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence=f"transformers_weights={tw_val!r}"[:240],
+                    )
+                )
+
+            # CVE-2026-12498: speaker_embeddings_path.json / *_path.json arbitrary file read/write traversal
+            if name_lower == "speaker_embeddings_path.json" or name_lower.endswith("_path.json"):
+                bad_paths: list[str] = []
+                for pk, pv in data.items():
+                    if isinstance(pk, str) and (".." in pk or pk.startswith(("/", "\\")) or ":" in pk):
+                        bad_paths.append(f"key:{pk}")
+                    if isinstance(pv, str) and _is_path_traversal(pv, fi.path.parent):
+                        bad_paths.append(f"{pk}={pv}")
+                if bad_paths:
+                    findings.append(
+                        Finding(
+                            rule_id="CONFIG-CVE-2026-12498-PATH-TRAVERSAL",
+                            severity=Severity.CRITICAL,
+                            category="path_traversal",
+                            title=f"Path traversal entries in {fi.path.name} (CVE-2026-12498 pattern)",
+                            description="Processor path mapping contains directory traversal or absolute host paths.",
+                            file_path=str(fi.path),
+                            model_name=unit.name,
+                            evidence="; ".join(bad_paths[:5])[:260],
+                        )
+                    )
 
             # Discover upstream HF repo candidate
             for key in ("_name_or_path", "base_model_name_or_path"):
@@ -673,5 +776,48 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
                             evidence=base_ref[:200],
                         )
                     )
+
+    # CVE-2026-12499: check for custom_generate/generate.py inside model directory
+    for fi in unit.files:
+        parts_lower = [p.lower() for p in fi.path.parts]
+        if "custom_generate" in parts_lower and fi.path.name.lower() == "generate.py":
+            findings.append(
+                Finding(
+                    rule_id="CONFIG-CVE-2026-12499-CUSTOM-GENERATE",
+                    severity=Severity.CRITICAL,
+                    category="remote_code_execution",
+                    title="Local custom_generate/generate.py shipped inside model directory (CVE-2026-12499)",
+                    description="transformers < 5.12.0 executes custom_generate/generate.py without requiring trust_remote_code=True.",
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                )
+            )
+
+    # 2026 automated HF stub-repo trap detector: tiny/no weights + executable Python/auto_map
+    weight_bytes = sum(
+        f.size
+        for f in unit.files
+        if f.detected_type in ("gguf", "safetensors", "onnx", "tf_savedmodel", "keras_zip", "hdf5", "flax_msgpack")
+    )
+    has_code_or_automap = any(
+        f.rule_id in ("CUSTOM-PYTHON-PRESENT", "CONFIG-AUTOMAP-LOCAL", "CONFIG-AUTOMAP-CROSS-REPO")
+        for f in findings
+    )
+    has_config = any(f.path.name.lower() == "config.json" for f in unit.files)
+    if has_config and has_code_or_automap and weight_bytes == 0:
+        findings.append(
+            Finding(
+                rule_id="REPO-STUB-CODE-TRAP",
+                severity=Severity.HIGH,
+                category="remote_code_execution",
+                title=f"Weightless model stub directory '{unit.name}' ships executable code/auto_map",
+                description=(
+                    "Repository has config.json + executable Python/auto_map hooks but zero real model weights—a pattern "
+                    "observed in automated Hugging Face credential-stealer stub campaigns."
+                ),
+                file_path=str(unit.root_dir),
+                model_name=unit.name,
+            )
+        )
 
     return findings

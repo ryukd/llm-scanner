@@ -76,10 +76,16 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     28: ("F64", 1, 8),
     29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
+    31: ("Q4_0_4_4", 32, 18),
+    32: ("Q4_0_4_8", 32, 18),
+    33: ("Q4_0_8_8", 32, 18),
     34: ("TQ1_0", 256, 54),
     35: ("TQ2_0", 256, 66),
     39: ("MXFP4", 32, 17),
 }
+
+MAX_SANE_DIM = 1 << 40
+INT64_MAX = (1 << 63) - 1
 
 MAX_KV_COUNT = 1_000_000
 MAX_TENSOR_COUNT = 2_000_000
@@ -133,6 +139,9 @@ class GGUFParsedFile:
     split_count: int | None = None
     split_tensors_count: int | None = None
     upstream_repos: list[str] = field(default_factory=list)
+    dim_overflow_tensors: list[str] = field(default_factory=list)
+    general_type: str = ""
+    adapter_type: str = ""
 
 
 class GGUFParseError(Exception):
@@ -334,6 +343,8 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
         split_count: int | None = None
         split_tensors_count: int | None = None
         upstream_repos: list[str] = []
+        general_type = ""
+        adapter_type = ""
 
         for _ in range(kv_count):
             key = _read_string(fh, file_size, max_read=65536)
@@ -350,6 +361,10 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
                 split_count = val
             elif key == "split.tensors.count" and isinstance(val, int):
                 split_tensors_count = val
+            elif key == "general.type" and isinstance(val, str):
+                general_type = val
+            elif key == "adapter.type" and isinstance(val, str):
+                adapter_type = val
             elif isinstance(val, str) and (
                 key in ("general.url", "general.repo_url", "general.source.url")
                 or key.endswith(".repo_url")
@@ -362,6 +377,7 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
 
         tensors: list[GGUFTensorInfo] = []
         unknown_types: set[int] = set()
+        dim_overflow_tensors: list[str] = []
         for _ in range(tensor_count):
             tname = _read_string(fh, file_size, max_read=4096)
             (n_dims,) = struct.unpack("<I", _read_exact(fh, 4))
@@ -370,6 +386,8 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
             dims = struct.unpack(f"<{n_dims}Q", _read_exact(fh, 8 * n_dims)) if n_dims else ()
             ggml_type, offset = struct.unpack("<IQ", _read_exact(fh, 12))
             type_name, nbytes = _compute_tensor_nbytes(dims, ggml_type)
+            if any(d > MAX_SANE_DIM for d in dims) or (nbytes is not None and nbytes > INT64_MAX) or offset > INT64_MAX:
+                dim_overflow_tensors.append(f"{tname}(dims={dims}, nbytes={nbytes}, offset={offset})")
             if nbytes is None:
                 unknown_types.add(ggml_type)
             tensors.append(
@@ -401,6 +419,9 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
             split_count=split_count,
             split_tensors_count=split_tensors_count,
             upstream_repos=upstream_repos,
+            dim_overflow_tensors=dim_overflow_tensors,
+            general_type=general_type,
+            adapter_type=adapter_type,
         )
 
 
@@ -477,6 +498,39 @@ def scan_gguf_unit(
         if parsed.split_count is not None:
             eff_shard_count = parsed.split_count
 
+        # 0. CVE-2026-33298 (llama.cpp ggml_nbytes 64-bit integer overflow in tensor dims/offsets)
+        if parsed.dim_overflow_tensors:
+            findings.append(
+                Finding(
+                    rule_id="GGUF-CVE-2026-33298-DIM-OVERFLOW",
+                    severity=Severity.CRITICAL,
+                    category="parser_safety",
+                    title=f"GGUF tensor dimension/offset integer overflow ({len(parsed.dim_overflow_tensors)} tensor(s))",
+                    description=(
+                        "Tensor dimensions or offsets overflow 64-bit signed limits (CVE-2026-33298 llama.cpp "
+                        "ggml_nbytes heap-overflow exploit pattern)."
+                    ),
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                    evidence="; ".join(parsed.dim_overflow_tensors[:4])[:300],
+                )
+            )
+
+        # Control vector / adapter informational marker
+        if parsed.adapter_type.lower() == "control_vector" or parsed.general_type.lower() == "adapter":
+            findings.append(
+                Finding(
+                    rule_id="GGUF-ADAPTER-OR-CONTROL-VECTOR",
+                    severity=Severity.INFO,
+                    category="format",
+                    title=f"GGUF adapter/steering artifact detected (type={parsed.adapter_type or parsed.general_type})",
+                    description="LoRA adapters and control vectors directly steer model behavior at inference time; verify provenance.",
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                    evidence=f"general.type={parsed.general_type}, adapter.type={parsed.adapter_type}",
+                )
+            )
+
         # 1. Duplicate KV keys (parser differential!)
         for dup_key, count in parsed.duplicate_keys.items():
             is_tmpl = dup_key == "tokenizer.chat_template" or dup_key.startswith("tokenizer.chat_template.")
@@ -518,6 +572,20 @@ def scan_gguf_unit(
                         format_hint="jinja",
                     )
                 )
+                # Multimodal projector (mmproj) carrying a chat template is abnormal
+                if "mmproj" in fi.path.name.lower() or "projector" in fi.path.name.lower():
+                    findings.append(
+                        Finding(
+                            rule_id="GGUF-MMPROJ-EMBEDDED-TEMPLATE",
+                            severity=Severity.HIGH,
+                            category="shard_anomaly",
+                            title=f"Unexpected chat template embedded inside multimodal projector '{fi.path.name}'",
+                            description="Vision/audio mmproj GGUF files should not contain chat templates.",
+                            file_path=str(fi.path),
+                            model_name=unit.name,
+                            evidence=val[:240],
+                        )
+                    )
                 # Non-first shard carrying an embedded chat template!
                 if eff_shard_idx is not None and eff_shard_idx > 1:
                     findings.append(
@@ -637,10 +705,13 @@ def scan_gguf_unit(
                     findings.append(
                         Finding(
                             rule_id="GGUF-TENSOR-OUT-OF-BOUNDS",
-                            severity=Severity.HIGH,
+                            severity=Severity.CRITICAL,
                             category="parser_safety",
-                            title=f"GGUF tensor '{t.name}' extends past EOF",
-                            description=f"Tensor end ({t_end}) exceeds file size ({fi.size}); possible truncated or malformed exploit file.",
+                            title=f"GGUF tensor '{t.name}' extends past EOF (CVE-2026-7482 Bleeding Llama pattern)",
+                            description=(
+                                f"Tensor end ({t_end}) exceeds file size ({fi.size}); crafted OOB tensor bounds can "
+                                "trigger heap out-of-bounds memory leaks (Ollama CVE-2026-7482) or parser crashes."
+                            ),
                             file_path=str(fi.path),
                             model_name=unit.name,
                             evidence=f"{t.name}: offset={t.offset}, nbytes={t.nbytes}, file_size={fi.size}",

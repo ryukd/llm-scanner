@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ STANDARD_ONNX_DOMAINS = {"", "ai.onnx", "ai.onnx.ml", "ai.onnx.training", "com.m
 HDF5_LAMBDA_RE = re.compile(rb'"class_name"\s*:\s*"Lambda"|"module"\s*:\s*"keras\.layers\.core\.lambda_layer"', re.IGNORECASE)
 HDF5_EXEC_RE = re.compile(rb"(os\.system|subprocess\.|eval\(|exec\(|__import__|powershell|/bin/sh)", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+COREML_CUSTOM_RE = re.compile(rb"(customLayer|customModel|className|os\.system|subprocess\.|https?://)", re.IGNORECASE)
+MSGPACK_SUSPICIOUS_RE = re.compile(rb"(os\.system|subprocess\.|__reduce__|eval\(|exec\(|powershell|/bin/sh|https?://)", re.IGNORECASE)
 
 
 def _iter_proto_fields(data: bytes) -> list[tuple[int, int, bytes | int]]:
@@ -403,6 +406,129 @@ def _scan_openvino_xml(path: Path, model_name: str) -> list[Finding]:
     return findings
 
 
+def _scan_executorch(path: Path, model_name: str) -> list[Finding]:
+    """Inspect ExecuTorch .pte/.ptd FlatBuffer headers for structural anomalies (CVE-2025-54949..54952)."""
+    findings: list[Finding] = []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            hdr = fh.read(min(size, 256))
+    except OSError:
+        return findings
+
+    if len(hdr) < 16:
+        findings.append(
+            Finding(
+                rule_id="EXECUTORCH-MALFORMED-HEADER",
+                severity=Severity.HIGH,
+                category="parser_safety",
+                title=f"Truncated ExecuTorch file '{path.name}' ({size} bytes)",
+                description="Malformed ExecuTorch headers can trigger parser OOB reads (CVE-2025-54949..54952).",
+                file_path=str(path),
+                model_name=model_name,
+            )
+        )
+        return findings
+
+    root_offset = struct.unpack("<I", hdr[:4])[0]
+    tag = hdr[4:8]
+    if root_offset >= size or root_offset < 8:
+        findings.append(
+            Finding(
+                rule_id="EXECUTORCH-OOB-ROOT-OFFSET",
+                severity=Severity.HIGH,
+                category="parser_safety",
+                title=f"ExecuTorch FlatBuffer root offset out of bounds in '{path.name}'",
+                description=f"Root table offset ({root_offset}) is invalid for file size ({size}) (CVE-2025-54949..54952).",
+                file_path=str(path),
+                model_name=model_name,
+                evidence=f"root_offset={root_offset}, file_size={size}, tag={tag!r}",
+            )
+        )
+    else:
+        findings.append(
+            Finding(
+                rule_id="EXECUTORCH-BINARY-ARTIFACT",
+                severity=Severity.LOW,
+                category="format",
+                title=f"ExecuTorch FlatBuffer artifact detected: {path.name} ({tag.decode('ascii', errors='replace')})",
+                description="Ensure ExecuTorch runtime is >= 0.7.0 (patches CVE-2025-54949..54952 parser overflows).",
+                file_path=str(path),
+                model_name=model_name,
+                evidence=f"tag={tag!r}, size={size:,}",
+            )
+        )
+    return findings
+
+
+def _scan_coreml(path: Path, model_name: str) -> list[Finding]:
+    """Bounded static inspection of Apple CoreML .mlmodel protobuf files for custom layers/URLs."""
+    findings: list[Finding] = []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            buf = fh.read(min(size, 4 * 1024 * 1024))
+    except OSError:
+        return findings
+
+    m = COREML_CUSTOM_RE.search(buf)
+    if m:
+        hit = m.group(0).decode("latin-1", errors="replace")
+        sev = Severity.HIGH if hit.lower() in ("os.system", "subprocess.") else Severity.SUSPICIOUS
+        findings.append(
+            Finding(
+                rule_id="COREML-CUSTOM-LAYER-OR-EXEC",
+                severity=sev,
+                category="malicious_graph",
+                title=f"Custom layer or suspicious string in CoreML model '{path.name}'",
+                description="CoreML custom layers load external Swift/Obj-C/C++ code at runtime; verify provenance.",
+                file_path=str(path),
+                model_name=model_name,
+                evidence=hit,
+            )
+        )
+    return findings
+
+
+def _scan_flax_msgpack(path: Path, model_name: str) -> list[Finding]:
+    """Bounded static check of Flax/JAX/Orbax .msgpack checkpoints for embedded pickles/exec strings."""
+    findings: list[Finding] = []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            buf = fh.read(min(size, 2 * 1024 * 1024))
+    except OSError:
+        return findings
+
+    if b"\x80\x04\x95" in buf[:65536] or b"cos\nsystem\n" in buf:
+        findings.append(
+            Finding(
+                rule_id="FLAX-EMBEDDED-PICKLE",
+                severity=Severity.CRITICAL,
+                category="deserialization",
+                title=f"Embedded pickle payload signature inside Flax/JAX .msgpack '{path.name}'",
+                description="Pure MessagePack tensor checkpoints should not contain raw Python pickle streams.",
+                file_path=str(path),
+                model_name=model_name,
+            )
+        )
+    elif MSGPACK_SUSPICIOUS_RE.search(buf[:262144]):
+        m = MSGPACK_SUSPICIOUS_RE.search(buf[:262144])
+        findings.append(
+            Finding(
+                rule_id="FLAX-SUSPICIOUS-STRING",
+                severity=Severity.SUSPICIOUS,
+                category="metadata",
+                title=f"Suspicious command or URL string inside Flax .msgpack '{path.name}'",
+                description="Flax checkpoint header contains unexpected command or URL text.",
+                file_path=str(path),
+                model_name=model_name,
+                evidence=m.group(0).decode("latin-1", errors="replace") if m else "",
+            )
+        )
+    return findings
+
+
 def scan_onnx_keras_tf_unit(unit: ModelUnit) -> list[Finding]:
     findings: list[Finding] = []
     for fi in unit.files:
@@ -416,6 +542,12 @@ def scan_onnx_keras_tf_unit(unit: ModelUnit) -> list[Finding]:
             findings.extend(_scan_tf_savedmodel(fi.path, unit.name))
         elif fi.detected_type == "xml":
             findings.extend(_scan_openvino_xml(fi.path, unit.name))
+        elif fi.detected_type == "executorch":
+            findings.extend(_scan_executorch(fi.path, unit.name))
+        elif fi.detected_type == "coreml":
+            findings.extend(_scan_coreml(fi.path, unit.name))
+        elif fi.detected_type == "flax_msgpack":
+            findings.extend(_scan_flax_msgpack(fi.path, unit.name))
         elif fi.detected_type == "tensorrt_engine":
             findings.append(
                 Finding(

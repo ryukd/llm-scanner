@@ -1,17 +1,25 @@
-"""Zero-execution static scanner for Pickle, PyTorch ZIP/TorchScript, NumPy, skops, and evasion archives."""
+"""Zero-execution static scanner for Pickle VM, compressed joblib, PyTorch ZIP/TorchScript, NumPy, skops, and polyglots."""
 
 from __future__ import annotations
 
+import ast
+import bz2
+import gzip
 import io
 import json
+import lzma
+import math
 import pickletools
+import re
 import struct
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
 from ..models import FileInfo, Finding, ModelUnit, Severity
+from .gguf import _fingerprint_extra_bytes
 from .python_config import scan_python_source
 
 # Modules/callables that are ALWAYS CRITICAL when referenced inside a pickle stream
@@ -159,7 +167,28 @@ SAFE_PICKLE_MODULE_PREFIXES = (
     "torch.ao.",
 )
 
-MAX_PICKLE_SCAN_BYTES = 64 * 1024 * 1024  # 64 MiB cap per pickle stream
+DANGEROUS_BUILD_KEYS = {
+    "__reduce__",
+    "__reduce_ex__",
+    "__setstate__",
+    "__getattribute__",
+    "__globals__",
+    "__builtins__",
+    "__class__",
+    "__subclasses__",
+}
+
+MAX_PICKLE_SCAN_BYTES = 64 * 1024 * 1024  # 64 MiB cap per pickle / decompressed stream
+MAX_DECOMPRESS_DEPTH = 3
+PYTORCH_RAW_TENSOR_MEMBER_RE = re.compile(r"(?:^|/)data/\d+$")
+DTYPE_ITEMSIZE_RE = re.compile(r"[<>|=]?[a-zA-Z](\d+)$")
+
+
+class _Mark:
+    pass
+
+
+_MARK = _Mark()
 
 
 def _is_critical_global(module: str, name: str) -> bool:
@@ -179,77 +208,260 @@ def _is_safe_global(module: str, name: str) -> bool:
     return any(module.startswith(pref) for pref in SAFE_PICKLE_MODULE_PREFIXES)
 
 
+def _looks_like_pickle_bytes(data: bytes) -> bool:
+    if len(data) < 2:
+        return False
+    if data[0] == 0x80 and data[1] in (2, 3, 4, 5):
+        return True
+    return data.startswith((b"cos\n", b"cposix\n", b"cnt\n", b"cbuiltins\n", b"ctorch\n", b"(dp0", b"(lp0"))
+
+
+def _pop_to_mark(stack: list[Any]) -> list[Any]:
+    items: list[Any] = []
+    while stack:
+        val = stack.pop()
+        if val is _MARK:
+            items.reverse()
+            return items
+        items.append(val)
+    items.reverse()
+    return items
+
+
+def _inspect_state_for_dangerous_keys(obj: Any, depth: int = 0) -> list[str]:
+    if depth > 4:
+        return []
+    hits: list[str] = []
+    if isinstance(obj, str) and obj in DANGEROUS_BUILD_KEYS:
+        hits.append(obj)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj[:32]:
+            hits.extend(_inspect_state_for_dangerous_keys(item, depth + 1))
+    elif isinstance(obj, dict):
+        for k, v in list(obj.items())[:32]:
+            if isinstance(k, str) and k in DANGEROUS_BUILD_KEYS:
+                hits.append(k)
+            hits.extend(_inspect_state_for_dangerous_keys(v, depth + 1))
+    return hits
+
+
 def analyze_pickle_bytes(
     data: bytes,
     file_path: str,
     model_name: str,
     member_label: str = "",
 ) -> list[Finding]:
-    """Static opcode audit using pickletools.genops() — NEVER executes code."""
+    """Abstract stack+memo pickle VM static audit across ALL concatenated streams — NEVER executes code."""
     findings: list[Finding] = []
     loc = f"{file_path}::{member_label}" if member_label else file_path
 
     if not data:
         return findings
 
-    stack_strings: list[str] = []
+    buf = data[:MAX_PICKLE_SCAN_BYTES]
     critical_hits: list[str] = []
     unlisted_hits: list[str] = []
     ext_opcodes: list[str] = []
+    suspicious_builds: list[str] = []
+    suspicious_persids: list[str] = []
     has_reduce_or_build = False
 
-    try:
-        stream = io.BytesIO(data[:MAX_PICKLE_SCAN_BYTES])
-        for opcode, arg, _pos in pickletools.genops(stream):
-            op = opcode.name
-            if op in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "STRING", "SHORT_BINSTRING", "BINSTRING", "BINUNICODE8"):
-                if isinstance(arg, bytes):
-                    stack_strings.append(arg.decode("utf-8", errors="replace"))
-                elif isinstance(arg, str):
-                    stack_strings.append(arg)
-                if len(stack_strings) > 64:
-                    stack_strings = stack_strings[-64:]
+    offset = 0
+    stream_count = 0
+    max_streams = 16
 
-            elif op in ("GLOBAL", "INST"):
-                if isinstance(arg, str) and " " in arg:
-                    mod, name = arg.split(" ", 1)
-                else:
-                    mod, name = str(arg), ""
-                if _is_critical_global(mod, name):
-                    critical_hits.append(f"{mod}.{name}")
-                elif not _is_safe_global(mod, name):
-                    unlisted_hits.append(f"{mod}.{name}")
+    while offset < len(buf) and stream_count < max_streams:
+        # Skip trailing NUL padding between/after streams
+        if not any(buf[offset : min(len(buf), offset + 4096)]):
+            break
+        stream_count += 1
+        stack: list[Any] = []
+        memo: dict[int, Any] = {}
+        next_memo_idx = 0
+        saw_stop = False
+        last_end_offset = offset
 
-            elif op == "STACK_GLOBAL":
-                if len(stack_strings) >= 2:
-                    mod, name = stack_strings[-2], stack_strings[-1]
-                    stack_strings = stack_strings[:-2]
+        try:
+            sub = io.BytesIO(buf[offset:])
+            for opcode, arg, pos in pickletools.genops(sub):
+                op = opcode.name
+                # Track current stream position accurately for multi-stream STOP loop
+                last_end_offset = offset + sub.tell()
+
+                if op in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "STRING", "SHORT_BINSTRING", "BINSTRING", "BINUNICODE8"):
+                    sval = arg.decode("utf-8", errors="replace") if isinstance(arg, bytes) else str(arg)
+                    stack.append(sval)
+                elif op in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"):
+                    stack.append(arg[:128] if isinstance(arg, (bytes, bytearray)) else b"")
+                elif op in ("INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4", "FLOAT", "BINFLOAT", "NONE", "NEWTRUE", "NEWFALSE"):
+                    stack.append(arg)
+                elif op == "MARK":
+                    stack.append(_MARK)
+                elif op == "EMPTY_TUPLE":
+                    stack.append(())
+                elif op == "EMPTY_LIST":
+                    stack.append([])
+                elif op == "EMPTY_DICT":
+                    stack.append({})
+                elif op == "EMPTY_SET":
+                    stack.append(set())
+                elif op == "TUPLE1" and len(stack) >= 1:
+                    stack.append((stack.pop(),))
+                elif op == "TUPLE2" and len(stack) >= 2:
+                    b, a = stack.pop(), stack.pop()
+                    stack.append((a, b))
+                elif op == "TUPLE3" and len(stack) >= 3:
+                    c, b, a = stack.pop(), stack.pop(), stack.pop()
+                    stack.append((a, b, c))
+                elif op == "TUPLE":
+                    stack.append(tuple(_pop_to_mark(stack)))
+                elif op == "LIST":
+                    stack.append(_pop_to_mark(stack))
+                elif op == "DICT":
+                    items = _pop_to_mark(stack)
+                    d: dict[Any, Any] = {}
+                    for i in range(0, len(items) - 1, 2):
+                        k = items[i]
+                        if isinstance(k, (str, int, bytes)):
+                            d[k] = items[i + 1]
+                    stack.append(d)
+                elif op == "SETITEM" and len(stack) >= 3:
+                    val, key = stack.pop(), stack.pop()
+                    if isinstance(stack[-1], dict) and isinstance(key, (str, int, bytes)):
+                        stack[-1][key] = val
+                elif op == "SETITEMS":
+                    items = _pop_to_mark(stack)
+                    if stack and isinstance(stack[-1], dict):
+                        for i in range(0, len(items) - 1, 2):
+                            k = items[i]
+                            if isinstance(k, (str, int, bytes)):
+                                stack[-1][k] = items[i + 1]
+                elif op == "APPEND" and len(stack) >= 2:
+                    val = stack.pop()
+                    if isinstance(stack[-1], list) and len(stack[-1]) < 64:
+                        stack[-1].append(val)
+                elif op == "APPENDS":
+                    items = _pop_to_mark(stack)
+                    if stack and isinstance(stack[-1], list) and len(stack[-1]) < 64:
+                        stack[-1].extend(items[:32])
+                elif op == "POP" and stack:
+                    stack.pop()
+                elif op == "POP_MARK":
+                    _pop_to_mark(stack)
+                elif op == "DUP" and stack:
+                    stack.append(stack[-1])
+                elif op in ("PUT", "BINPUT", "LONG_BINPUT"):
+                    if stack:
+                        idx = int(arg) if arg is not None else next_memo_idx
+                        memo[idx] = stack[-1]
+                        next_memo_idx = max(next_memo_idx, idx + 1)
+                elif op == "MEMOIZE":
+                    if stack:
+                        memo[next_memo_idx] = stack[-1]
+                        next_memo_idx += 1
+                elif op in ("GET", "BINGET", "LONG_BINGET"):
+                    idx = int(arg) if arg is not None else -1
+                    stack.append(memo.get(idx, f"<memo:{idx}>"))
+                elif op in ("GLOBAL", "INST"):
+                    if isinstance(arg, str) and " " in arg:
+                        mod, name = arg.split(" ", 1)
+                    else:
+                        mod, name = str(arg), ""
+                    sym = f"{mod}.{name}"
                     if _is_critical_global(mod, name):
-                        critical_hits.append(f"{mod}.{name}")
+                        critical_hits.append(sym)
                     elif not _is_safe_global(mod, name):
-                        unlisted_hits.append(f"{mod}.{name}")
-                else:
-                    unlisted_hits.append("<dynamic STACK_GLOBAL>")
+                        unlisted_hits.append(sym)
+                    if op == "INST":
+                        _pop_to_mark(stack)
+                    stack.append(("<global>", mod, name))
+                elif op == "STACK_GLOBAL":
+                    if len(stack) >= 2:
+                        name_obj, mod_obj = stack.pop(), stack.pop()
+                        mod = str(mod_obj) if isinstance(mod_obj, str) else "<dynamic>"
+                        name = str(name_obj) if isinstance(name_obj, str) else "<dynamic>"
+                        sym = f"{mod}.{name}"
+                        if _is_critical_global(mod, name):
+                            critical_hits.append(sym)
+                        elif not _is_safe_global(mod, name):
+                            unlisted_hits.append(sym)
+                        stack.append(("<global>", mod, name))
+                    else:
+                        unlisted_hits.append("<dynamic STACK_GLOBAL>")
+                        stack.append(("<global>", "<dynamic>", "<dynamic>"))
+                elif op in ("EXT1", "EXT2", "EXT4"):
+                    ext_opcodes.append(f"{op}({arg})")
+                    stack.append(("<ext>", str(arg)))
+                elif op in ("PERSID", "BINPERSID"):
+                    pid = arg if op == "PERSID" else (stack.pop() if stack else None)
+                    # Standard PyTorch tensor storage persistent ID is tuple ('storage', ...)
+                    is_torch_storage = isinstance(pid, tuple) and len(pid) >= 2 and pid[0] == "storage"
+                    if not is_torch_storage:
+                        suspicious_persids.append(f"{op}({str(pid)[:80]})")
+                    stack.append(("<persid>", pid))
+                elif op in ("REDUCE", "NEWOBJ", "NEWOBJ_EX", "OBJ"):
+                    has_reduce_or_build = True
+                    if op == "REDUCE" and len(stack) >= 2:
+                        _args, func = stack.pop(), stack.pop()
+                        stack.append(("<instance>", func))
+                    elif op == "NEWOBJ" and len(stack) >= 2:
+                        _args, cls = stack.pop(), stack.pop()
+                        stack.append(("<instance>", cls))
+                    elif op == "NEWOBJ_EX" and len(stack) >= 3:
+                        _kw, _args, cls = stack.pop(), stack.pop(), stack.pop()
+                        stack.append(("<instance>", cls))
+                    elif op == "OBJ":
+                        items = _pop_to_mark(stack)
+                        cls = items[0] if items else "<unknown>"
+                        stack.append(("<instance>", cls))
+                elif op == "BUILD":
+                    has_reduce_or_build = True
+                    if len(stack) >= 2:
+                        state = stack.pop()
+                        target = stack[-1]
+                        bad_keys = _inspect_state_for_dangerous_keys(state)
+                        if bad_keys:
+                            suspicious_builds.append(f"BUILD({target!r}) mutating {sorted(set(bad_keys))}")
+                elif op == "STOP":
+                    saw_stop = True
+                    break
 
-            elif op in ("EXT1", "EXT2", "EXT4"):
-                ext_opcodes.append(f"{op}({arg})")
+                # Keep abstract stack bounded on huge checkpoints
+                if len(stack) > 4096:
+                    stack = stack[-2048:]
+        except Exception as exc:
+            findings.append(
+                Finding(
+                    rule_id="PICKLE-MALFORMED-STREAM",
+                    severity=Severity.HIGH,
+                    category="deserialization",
+                    title="Malformed or obfuscated pickle opcode stream",
+                    description=f"Fail-closed pickle parse error in {loc} (stream #{stream_count}): {exc}",
+                    file_path=file_path,
+                    model_name=model_name,
+                    evidence=f"{member_label}: {exc}" if member_label else str(exc),
+                )
+            )
+            break
 
-            elif op in ("REDUCE", "BUILD", "NEWOBJ", "NEWOBJ_EX", "OBJ"):
-                has_reduce_or_build = True
+        if not saw_stop or last_end_offset <= offset:
+            break
+        offset = last_end_offset
 
-            elif op == "STOP":
-                break
-    except Exception as exc:
+    if stream_count > 1:
         findings.append(
             Finding(
-                rule_id="PICKLE-MALFORMED-STREAM",
-                severity=Severity.HIGH,
+                rule_id="PICKLE-MULTI-STREAM-CONCAT",
+                severity=Severity.CRITICAL if (critical_hits or unlisted_hits) else Severity.HIGH,
                 category="deserialization",
-                title="Malformed or obfuscated pickle opcode stream",
-                description=f"Fail-closed pickle parse error in {loc}: {exc}",
+                title=f"Multi-stream concatenated pickle detected ({stream_count} streams after STOP)",
+                description=(
+                    f"Pickle buffer ({loc}) appends additional streams past the first STOP opcode—a known "
+                    "scanner-evasion technique to hide payloads past naive single-STOP analyzers."
+                ),
                 file_path=file_path,
                 model_name=model_name,
-                evidence=f"{member_label}: {exc}" if member_label else str(exc),
+                evidence=f"streams={stream_count}",
             )
         )
 
@@ -267,6 +479,34 @@ def analyze_pickle_bytes(
                 file_path=file_path,
                 model_name=model_name,
                 evidence=", ".join(uniq[:10]),
+            )
+        )
+
+    if suspicious_builds:
+        findings.append(
+            Finding(
+                rule_id="PICKLE-SUSPICIOUS-BUILD",
+                severity=Severity.CRITICAL,
+                category="deserialization",
+                title="Dangerous pickle BUILD/__setstate__ attribute injection (CVE-2025-32434 / CVE-2026-24747 pattern)",
+                description="BUILD opcode injects dunder/execution attributes into an unpickled object state.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence="; ".join(suspicious_builds[:5])[:260],
+            )
+        )
+
+    if suspicious_persids:
+        findings.append(
+            Finding(
+                rule_id="PICKLE-SUSPICIOUS-PERSID",
+                severity=Severity.HIGH,
+                category="deserialization",
+                title="Non-standard pickle persistent_load (PERSID/BINPERSID) detected",
+                description="Custom persistent IDs outside PyTorch tensor storage descriptors can invoke custom loader hooks.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=", ".join(suspicious_persids[:6])[:240],
             )
         )
 
@@ -305,8 +545,132 @@ def analyze_pickle_bytes(
     return findings
 
 
+def _safe_decompress_stream(
+    raw: bytes,
+    kind: str,
+    file_path: str,
+    model_name: str,
+) -> tuple[bytes | None, list[Finding]]:
+    """Bounded decompression for joblib/gzip/zlib/bz2/lzma with zip-bomb guard."""
+    findings: list[Finding] = []
+    limit = MAX_PICKLE_SCAN_BYTES
+    try:
+        if kind == "gzip_archive":
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gzf:
+                out = gzf.read(limit + 1)
+        elif kind == "zlib_archive":
+            dec = zlib.decompressobj()
+            out = dec.decompress(raw, limit + 1)
+        elif kind == "bz2_archive":
+            dec_b = bz2.BZ2Decompressor()
+            out = dec_b.decompress(raw, limit + 1)
+        elif kind == "lzma_archive":
+            dec_x = lzma.LZMADecompressor()
+            out = dec_x.decompress(raw, limit + 1)
+        else:
+            return None, findings
+    except Exception as exc:
+        findings.append(
+            Finding(
+                rule_id="ARCHIVE-DECOMPRESS-ERROR",
+                severity=Severity.SUSPICIOUS,
+                category="archive_evasion",
+                title=f"Failed to decompress {kind} stream (fail-closed)",
+                description=f"Decompression error: {exc}",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=str(exc)[:200],
+            )
+        )
+        return None, findings
+
+    if len(out) > limit and len(raw) > 0 and (len(out) / len(raw)) > 100:
+        findings.append(
+            Finding(
+                rule_id="ARCHIVE-DECOMPRESSION-BOMB",
+                severity=Severity.HIGH,
+                category="dos",
+                title=f"Suspected decompression bomb in {kind} (>100x expansion ratio)",
+                description=f"Compressed input ({len(raw):,} B) expanded past {limit // (1024*1024)} MiB safety cap.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=f"compressed={len(raw)}, expanded>{limit}",
+            )
+        )
+        return out[:limit], findings
+    return out, findings
+
+
+def _inspect_decompressed_payload(
+    data: bytes,
+    file_path: str,
+    model_name: str,
+    label: str,
+    depth: int = 0,
+) -> list[Finding]:
+    """Recursively inspect bytes peeled from gzip/zlib/bz2/lzma (catches compressed joblib pickles!)."""
+    findings: list[Finding] = []
+    if not data or depth > MAX_DECOMPRESS_DEPTH:
+        return findings
+
+    if _looks_like_pickle_bytes(data):
+        findings.extend(analyze_pickle_bytes(data, file_path, model_name, member_label=label))
+    elif data.startswith(b"\x93NUMPY"):
+        findings.extend(_scan_numpy_header(io.BytesIO(data), file_path, model_name, label=label, total_size=len(data)))
+    elif data.startswith(b"\x1f\x8b\x08"):
+        inner, f2 = _safe_decompress_stream(data, "gzip_archive", file_path, model_name)
+        findings.extend(f2)
+        if inner:
+            findings.extend(_inspect_decompressed_payload(inner, file_path, model_name, f"{label}->gzip", depth + 1))
+    elif data.startswith(b"BZh") and len(data) >= 4 and 49 <= data[3] <= 57:
+        inner, f2 = _safe_decompress_stream(data, "bz2_archive", file_path, model_name)
+        findings.extend(f2)
+        if inner:
+            findings.extend(_inspect_decompressed_payload(inner, file_path, model_name, f"{label}->bz2", depth + 1))
+    elif data.startswith(b"\xfd7zXZ\x00"):
+        inner, f2 = _safe_decompress_stream(data, "lzma_archive", file_path, model_name)
+        findings.extend(f2)
+        if inner:
+            findings.extend(_inspect_decompressed_payload(inner, file_path, model_name, f"{label}->lzma", depth + 1))
+    elif len(data) >= 265 and data[257:262] == b"ustar":
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                for member in tf.getmembers():
+                    if member.isfile() and member.size <= MAX_PICKLE_SCAN_BYTES:
+                        ext_f = tf.extractfile(member)
+                        if not ext_f:
+                            continue
+                        mbytes = ext_f.read()
+                        if _looks_like_pickle_bytes(mbytes):
+                            findings.extend(analyze_pickle_bytes(mbytes, file_path, model_name, f"{label}::{member.name}"))
+                        elif member.name.lower().endswith(".py"):
+                            findings.extend(
+                                scan_python_source(
+                                    mbytes.decode("utf-8", errors="replace"),
+                                    f"{file_path}::{label}::{member.name}",
+                                    model_name,
+                                )
+                            )
+        except tarfile.TarError:
+            pass
+    elif data.startswith((b"MZ", b"\x7fELF")):
+        findings.append(
+            Finding(
+                rule_id="COMPRESSED-EMBEDDED-EXECUTABLE",
+                severity=Severity.CRITICAL,
+                category="side_load",
+                title=f"Executable binary hidden inside compressed stream ({label})",
+                description="Decompressed model artifact contains a native executable header.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=f"magic={data[:16].hex()}",
+            )
+        )
+    return findings
+
+
 def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
-    """Low-level ZIP Local-Header vs Central-Directory audit (defeats CVE-2025-1944/1945/10156)."""
+    """Low-level ZIP Local-Header vs Central-Directory + polyglot audit (defeats CVE-2025-1944/1945/10156)."""
     findings: list[Finding] = []
     file_size = path.stat().st_size
     if file_size < 22:
@@ -314,6 +678,26 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
 
     try:
         with path.open("rb") as fh:
+            # Check for prepended polyglot bytes before first Local File Header
+            head = fh.read(min(file_size, 4096))
+            first_lfh = head.find(b"PK\x03\x04")
+            if first_lfh > 0:
+                prefix = head[:first_lfh]
+                if any(prefix):
+                    sev, detail = _fingerprint_extra_bytes(prefix)
+                    findings.append(
+                        Finding(
+                            rule_id="ZIP-PREPENDED-POLYGLOT",
+                            severity=sev,
+                            category="archive_evasion",
+                            title=f"Prepended polyglot data ({first_lfh} bytes) before ZIP header",
+                            description=f"Data prepended before PK\\x03\\x04 (possible ZIP/pickle polyglot): {detail}.",
+                            file_path=str(path),
+                            model_name=model_name,
+                            evidence=f"offset={first_lfh}, {detail}",
+                        )
+                    )
+
             # Find End of Central Directory (EOCD) in last 66 KiB
             tail_len = min(file_size, 65557)
             fh.seek(file_size - tail_len)
@@ -333,12 +717,31 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
                 )
                 return findings
 
-            eocd_abs = (file_size - tail_len) + eocd_pos
             if eocd_pos + 22 > len(tail):
                 return findings
-            _sig, _disk, _cd_disk, _cnt_disk, cd_total, cd_size, cd_offset, _cmt_len = struct.unpack(
+            _sig, _disk, _cd_disk, _cnt_disk, cd_total, cd_size, cd_offset, cmt_len = struct.unpack(
                 "<4sHHHHIIH", tail[eocd_pos : eocd_pos + 22]
             )
+            eocd_abs_end = (file_size - tail_len) + eocd_pos + 22 + cmt_len
+            if eocd_abs_end < file_size:
+                excess = file_size - eocd_abs_end
+                fh.seek(eocd_abs_end)
+                trailing = fh.read(min(excess, 65536)).lstrip(b"\x00")
+                if trailing:
+                    sev, detail = _fingerprint_extra_bytes(trailing)
+                    findings.append(
+                        Finding(
+                            rule_id="ZIP-TRAILING-POLYGLOT",
+                            severity=sev,
+                            category="archive_evasion",
+                            title=f"Trailing polyglot data ({excess:,} bytes) appended past ZIP EOCD",
+                            description=f"Non-zero bytes appended after ZIP archive end: {detail}.",
+                            file_path=str(path),
+                            model_name=model_name,
+                            evidence=f"eocd_end={eocd_abs_end}, file_size={file_size}, {detail}",
+                        )
+                    )
+
             # Skip ZIP64 sentinel values cleanly (let zipfile inspect members)
             if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF or cd_total == 0xFFFF:
                 return findings
@@ -383,7 +786,7 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
                     _uncomp_sz,
                     name_len,
                     extra_len,
-                    cmt_len,
+                    cmt_len_e,
                     _disk_start,
                     _int_attr,
                     _ext_attr,
@@ -392,18 +795,16 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
 
                 name_end = pos + 46 + name_len
                 cd_name = cd_bytes[pos + 46 : name_end].decode("utf-8", errors="replace")
-                pos = name_end + extra_len + cmt_len
+                pos = name_end + extra_len + cmt_len_e
                 entries_checked += 1
 
                 seen_names[cd_name] = seen_names.get(cd_name, 0) + 1
                 if cd_name.startswith(("/", "\\")) or ".." in cd_name.replace("\\", "/").split("/"):
                     zip_slip.append(cd_name)
 
-                # Check encrypted or unusual reserved flag bits (CVE-2025-1945)
                 if flag_bits & 0x0001:
                     suspicious_flags.append(f"{cd_name} (encrypted bit set)")
 
-                # Cross-check Local File Header filename vs Central Directory filename (CVE-2025-1944)
                 if local_hdr_offset + 30 <= file_size:
                     fh.seek(local_hdr_offset)
                     lfh = fh.read(30)
@@ -420,7 +821,7 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
                         rule_id="ZIP-HEADER-FILENAME-MISMATCH",
                         severity=Severity.CRITICAL,
                         category="archive_evasion",
-                        title=f"ZIP Local-Header vs Central-Directory filename mismatch (CVE-2025-1944)",
+                        title="ZIP Local-Header vs Central-Directory filename mismatch (CVE-2025-1944)",
                         description=(
                             "Tampered ZIP member names differ between Local Header and Central Directory—a known "
                             "technique to crash scanners while PyTorch still loads the malicious pickle."
@@ -469,7 +870,6 @@ def _audit_raw_zip_structure(path: Path, model_name: str) -> list[Finding]:
                         evidence=", ".join(suspicious_flags[:6]),
                     )
                 )
-            _ = eocd_abs
     except OSError:
         pass
 
@@ -523,7 +923,7 @@ def _scan_skops_zip(zf: zipfile.ZipFile, fi: FileInfo, model_name: str) -> list[
                 rule_id="SKOPS-UNSAFE-SCHEMA-NODE",
                 severity=Severity.CRITICAL,
                 category="deserialization",
-                title=f"Dangerous skops schema node(s) detected (CVE-2025-54412/54413 vector)",
+                title="Dangerous skops schema node(s) detected (CVE-2025-54412/54413 vector)",
                 description="skops schema.json contains MethodNode/OperatorFuncNode or dangerous module references.",
                 file_path=str(fi.path),
                 model_name=model_name,
@@ -533,8 +933,14 @@ def _scan_skops_zip(zf: zipfile.ZipFile, fi: FileInfo, model_name: str) -> list[
     return findings
 
 
-def _scan_numpy_header(fh: io.BufferedReader | Any, file_path: str, model_name: str, label: str = "") -> list[Finding]:
-    """Inspect .npy header for object dtype (`|O` / `object`), which invokes pickle on np.load()."""
+def _scan_numpy_header(
+    fh: io.BufferedReader | Any,
+    file_path: str,
+    model_name: str,
+    label: str = "",
+    total_size: int | None = None,
+) -> list[Finding]:
+    """Inspect .npy header for object-dtype pickles AND CVE-2025-62608 MLX shape/bounds overflow."""
     findings: list[Finding] = []
     magic = fh.read(6)
     if magic != b"\x93NUMPY":
@@ -544,14 +950,23 @@ def _scan_numpy_header(fh: io.BufferedReader | Any, file_path: str, model_name: 
         return findings
     major = ver[0]
     if major == 1:
-        hdr_len = struct.unpack("<H", fh.read(2))[0]
+        raw_len = fh.read(2)
+        if len(raw_len) != 2:
+            return findings
+        hdr_len = struct.unpack("<H", raw_len)[0]
+        header_total = 10 + hdr_len
     elif major in (2, 3):
-        hdr_len = struct.unpack("<I", fh.read(4))[0]
+        raw_len = fh.read(4)
+        if len(raw_len) != 4:
+            return findings
+        hdr_len = struct.unpack("<I", raw_len)[0]
+        header_total = 12 + hdr_len
     else:
         return findings
     if hdr_len > 1024 * 1024:
         return findings
     hdr_str = fh.read(hdr_len).decode("latin-1", errors="replace")
+
     if "'|O'" in hdr_str or '"|O"' in hdr_str or "'O'" in hdr_str or "object" in hdr_str:
         payload = fh.read(MAX_PICKLE_SCAN_BYTES)
         findings.append(
@@ -567,23 +982,59 @@ def _scan_numpy_header(fh: io.BufferedReader | Any, file_path: str, model_name: 
             )
         )
         findings.extend(analyze_pickle_bytes(payload, file_path, model_name, member_label=label or "npy_object"))
+        return findings
+
+    # CVE-2025-62608: Validate declared shape * itemsize against actual file length
+    try:
+        hdr_dict = ast.literal_eval(hdr_str.strip())
+        if isinstance(hdr_dict, dict):
+            shape = hdr_dict.get("shape")
+            descr = str(hdr_dict.get("descr", ""))
+            m_sz = DTYPE_ITEMSIZE_RE.match(descr)
+            if isinstance(shape, tuple) and all(isinstance(d, int) and d >= 0 for d in shape) and m_sz:
+                itemsize = int(m_sz.group(1))
+                elem_count = math.prod(shape) if shape else 1
+                expected_bytes = elem_count * itemsize
+                if total_size is not None and (header_total + expected_bytes) > total_size:
+                    findings.append(
+                        Finding(
+                            rule_id="NUMPY-CVE-2025-62608-SHAPE-OOB",
+                            severity=Severity.HIGH,
+                            category="parser_safety",
+                            title="NumPy .npy shape declares more bytes than file contains (CVE-2025-62608 MLX pattern)",
+                            description=(
+                                f"Declared array payload ({expected_bytes:,} B) exceeds remaining file bytes "
+                                f"({max(0, total_size - header_total):,} B); crafted headers trigger heap OOB reads in MLX."
+                            ),
+                            file_path=file_path,
+                            model_name=model_name,
+                            evidence=f"shape={shape}, descr={descr}, file_size={total_size}",
+                        )
+                    )
+    except Exception:
+        pass
+
     return findings
 
 
 def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
-    """Scan pickle files, PyTorch ZIP/TorchScript/torch.package, .npy/.npz, skops, and evasion archives."""
+    """Scan pickle files, compressed joblib, PyTorch ZIP/TorchScript/torch.package, .npy/.npz, skops, and evasions."""
     findings: list[Finding] = []
 
     for fi in unit.files:
         ext = fi.path.suffix.lower()
 
-        # CVE-2025-10155: Extension masquerading (pickle/ZIP/7z disguised as safe weight format!)
+        # CVE-2025-10155: Extension masquerading (pickle/ZIP/7z/compressed disguised as safe weight format!)
         if ext in (".safetensors", ".gguf", ".json", ".txt", ".md") and fi.detected_type in (
             "pickle",
             "zip_archive",
             "sevenzip",
             "rar_archive",
             "tar_archive",
+            "gzip_archive",
+            "bz2_archive",
+            "lzma_archive",
+            "zlib_archive",
         ):
             findings.append(
                 Finding(
@@ -620,6 +1071,25 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
             )
             continue
 
+        # Compressed joblib / gzip / zlib / bz2 / lzma streams (peel & scan inner pickles/tars/arrays!)
+        if fi.detected_type in ("gzip_archive", "zlib_archive", "bz2_archive", "lzma_archive"):
+            if fi.size <= MAX_PICKLE_SCAN_BYTES:
+                try:
+                    raw_comp = fi.path.read_bytes()
+                    decompressed, comp_findings = _safe_decompress_stream(
+                        raw_comp, fi.detected_type, str(fi.path), unit.name
+                    )
+                    findings.extend(comp_findings)
+                    if decompressed:
+                        findings.extend(
+                            _inspect_decompressed_payload(
+                                decompressed, str(fi.path), unit.name, fi.detected_type
+                            )
+                        )
+                except OSError:
+                    pass
+            continue
+
         # Raw pickle files
         if fi.detected_type == "pickle":
             try:
@@ -649,19 +1119,22 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                         findings.extend(_scan_skops_zip(zf, fi, unit.name))
 
                     for info in zf.infolist():
+                        if info.is_dir():
+                            continue
                         mname = info.filename
                         ml = mname.lower()
-                        # Ignore huge raw tensor storage blobs inside PyTorch ZIPs (data/0, data/1...)
-                        if info.file_size > MAX_PICKLE_SCAN_BYTES and not ml.endswith((".pkl", ".pickle", ".py")):
+                        is_known_pickle_name = ml.endswith((".pkl", ".pickle", "data.pkl", "constants.pkl"))
+
+                        if info.file_size > MAX_PICKLE_SCAN_BYTES and not (is_known_pickle_name or ml.endswith(".py")):
                             continue
-                        if ml.endswith((".pkl", ".pickle", "data.pkl", "constants.pkl")):
+
+                        if is_known_pickle_name:
                             try:
                                 member_bytes = zf.read(info)
                                 findings.extend(
                                     analyze_pickle_bytes(member_bytes, str(fi.path), unit.name, member_label=mname)
                                 )
                             except Exception as exc:
-                                # CVE-2025-10156: CRC/flag mismatch causing zipfile.read() failure -> FAIL CLOSED!
                                 findings.append(
                                     Finding(
                                         rule_id="ZIP-MEMBER-EXTRACT-FAILED",
@@ -675,7 +1148,6 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                                     )
                                 )
                         elif ml.endswith(".py"):
-                            # TorchScript code/*.py or torch.package embedded Python modules!
                             try:
                                 src = zf.read(info).decode("utf-8", errors="replace")
                                 findings.extend(
@@ -691,7 +1163,9 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                             try:
                                 raw_npy = zf.read(info)
                                 findings.extend(
-                                    _scan_numpy_header(io.BytesIO(raw_npy), str(fi.path), unit.name, label=mname)
+                                    _scan_numpy_header(
+                                        io.BytesIO(raw_npy), str(fi.path), unit.name, label=mname, total_size=len(raw_npy)
+                                    )
                                 )
                             except Exception:
                                 pass
@@ -708,6 +1182,62 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                                     evidence=mname,
                                 )
                             )
+                        elif info.file_size <= 16 * 1024 * 1024:
+                            # CVE-2025-1889 defense: content-sniff non-.pkl ZIP members for hidden pickles/executables/nested ZIPs!
+                            try:
+                                with zf.open(info, "r") as mf:
+                                    peek = mf.read(64)
+                                if PYTORCH_RAW_TENSOR_MEMBER_RE.search(ml) and not (
+                                    _looks_like_pickle_bytes(peek)
+                                    or peek.startswith((b"PK\x03\x04", b"MZ\x90", b"\x7fELF"))
+                                ):
+                                    continue
+                                if _looks_like_pickle_bytes(peek):
+                                    full_member = zf.read(info)
+                                    findings.extend(
+                                        analyze_pickle_bytes(full_member, str(fi.path), unit.name, member_label=mname)
+                                    )
+                                elif peek.startswith(b"MZ") and (b"PE\x00\x00" in peek or b"This program" in peek):
+                                    findings.append(
+                                        Finding(
+                                            rule_id="ZIP-EMBEDDED-EXECUTABLE",
+                                            severity=Severity.CRITICAL,
+                                            category="side_load",
+                                            title=f"Disguised Windows PE executable inside archive member '{mname}'",
+                                            description="Archive member carries PE executable magic bytes regardless of extension.",
+                                            file_path=str(fi.path),
+                                            model_name=unit.name,
+                                            evidence=f"member={mname}, magic={peek[:16].hex()}",
+                                        )
+                                    )
+                                elif peek.startswith(b"\x7fELF"):
+                                    findings.append(
+                                        Finding(
+                                            rule_id="ZIP-EMBEDDED-EXECUTABLE",
+                                            severity=Severity.CRITICAL,
+                                            category="side_load",
+                                            title=f"Disguised ELF executable inside archive member '{mname}'",
+                                            description="Archive member carries ELF executable magic bytes.",
+                                            file_path=str(fi.path),
+                                            model_name=unit.name,
+                                            evidence=f"member={mname}, magic={peek[:16].hex()}",
+                                        )
+                                    )
+                                elif peek.startswith(b"PK\x03\x04"):
+                                    findings.append(
+                                        Finding(
+                                            rule_id="ZIP-NESTED-ARCHIVE",
+                                            severity=Severity.SUSPICIOUS,
+                                            category="archive_evasion",
+                                            title=f"Nested ZIP archive inside member '{mname}'",
+                                            description="Nested archives inside model files can obscure payloads from single-pass scanners.",
+                                            file_path=str(fi.path),
+                                            model_name=unit.name,
+                                            evidence=mname,
+                                        )
+                                    )
+                            except Exception:
+                                pass
             except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
                 findings.append(
                     Finding(
@@ -727,7 +1257,7 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
         if fi.detected_type == "numpy":
             try:
                 with fi.path.open("rb") as fh:
-                    findings.extend(_scan_numpy_header(fh, str(fi.path), unit.name))
+                    findings.extend(_scan_numpy_header(fh, str(fi.path), unit.name, total_size=fi.size))
             except OSError:
                 pass
             continue
@@ -752,24 +1282,22 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                             )
                         if member.isfile() and member.size <= MAX_PICKLE_SCAN_BYTES:
                             ml = member.name.lower()
-                            if ml.endswith((".pkl", ".pickle")) or ml in ("pickle", "sys_info"):
-                                extracted = tf.extractfile(member)
-                                if extracted:
-                                    findings.extend(
-                                        analyze_pickle_bytes(
-                                            extracted.read(), str(fi.path), unit.name, member_label=member.name
-                                        )
-                                    )
+                            extracted = tf.extractfile(member)
+                            if not extracted:
+                                continue
+                            mbytes = extracted.read()
+                            if ml.endswith((".pkl", ".pickle")) or ml in ("pickle", "sys_info") or _looks_like_pickle_bytes(mbytes):
+                                findings.extend(
+                                    analyze_pickle_bytes(mbytes, str(fi.path), unit.name, member_label=member.name)
+                                )
                             elif ml.endswith(".py"):
-                                extracted = tf.extractfile(member)
-                                if extracted:
-                                    findings.extend(
-                                        scan_python_source(
-                                            extracted.read().decode("utf-8", errors="replace"),
-                                            file_path=f"{fi.path}::{member.name}",
-                                            model_name=unit.name,
-                                        )
+                                findings.extend(
+                                    scan_python_source(
+                                        mbytes.decode("utf-8", errors="replace"),
+                                        file_path=f"{fi.path}::{member.name}",
+                                        model_name=unit.name,
                                     )
+                                )
             except (tarfile.TarError, OSError) as exc:
                 findings.append(
                     Finding(

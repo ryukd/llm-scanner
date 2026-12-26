@@ -1,7 +1,9 @@
-"""Detection and decoding of invisible Unicode smuggling and bidi obfuscation."""
+"""Detection and decoding of invisible Unicode smuggling, bidi overrides, and homoglyph spoofing."""
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -38,6 +40,39 @@ ZERO_WIDTH_AND_INVISIBLE = {
     0xFFA0,  # HALFWIDTH HANGUL FILLER
 }
 
+# Common Cyrillic / Greek / Latin-extended confusables mapped to ASCII skeleton
+CONFUSABLE_MAP: dict[str, str] = {
+    # Cyrillic lowercase & uppercase lookalikes
+    "\u0430": "a", "\u0410": "A",
+    "\u0432": "b", "\u0412": "B",
+    "\u0441": "c", "\u0421": "C",
+    "\u0501": "d", "\u0435": "e", "\u0415": "E",
+    "\u04bb": "h", "\u041d": "H",
+    "\u0456": "i", "\u0406": "I", "\u04cf": "l",
+    "\u0458": "j", "\u0408": "J",
+    "\u043a": "k", "\u041a": "K",
+    "\u043c": "m", "\u041c": "M",
+    "\u043e": "o", "\u041e": "O",
+    "\u0440": "p", "\u0420": "P",
+    "\u0455": "s", "\u0405": "S",
+    "\u0442": "t", "\u0422": "T",
+    "\u0443": "y", "\u04ae": "Y",
+    "\u0445": "x", "\u0425": "X",
+    "\u0443": "y", "\u0454": "e",
+    # Greek lookalikes
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+    "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+    "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v",
+    "\u03ba": "k", "\u03b9": "i", "\u03c7": "x",
+    # Punctuation / underscore / quote confusables
+    "\uff3f": "_", "\u2010": "-", "\u2011": "-", "\u2212": "-",
+}
+
+CONFUSABLE_TRANS = str.maketrans(CONFUSABLE_MAP)
+WORD_TOKEN_RE = re.compile(r"[^\s.,;:!?()\[\]{}<>\"'`/\\|=+*~^&%$#@]+")
+
 
 @dataclass
 class UnicodeAnomaly:
@@ -45,6 +80,33 @@ class UnicodeAnomaly:
     count: int
     decoded_payload: str = ""
     sample: str = ""
+
+
+def confusable_skeleton(text: str) -> str:
+    """Return NFKC + Cyrillic/Greek homoglyph-normalized ASCII-friendly skeleton for evasion-resistant matching."""
+    if not text:
+        return ""
+    nfkc = unicodedata.normalize("NFKC", text)
+    return nfkc.translate(CONFUSABLE_TRANS)
+
+
+def detect_mixed_script_homoglyphs(text: str) -> list[str]:
+    """Detect tokens mixing ASCII Latin letters with Cyrillic/Greek confusables (e.g. 'ignоre', '__clаss__')."""
+    if not text or text.isascii():
+        return []
+    hits: list[str] = []
+    for m in WORD_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if tok.isascii() or len(tok) < 3:
+            continue
+        has_ascii_alpha = any("A" <= c <= "Z" or "a" <= c <= "z" for c in tok)
+        has_confusable = any(c in CONFUSABLE_MAP for c in tok)
+        if has_ascii_alpha and has_confusable:
+            skel = confusable_skeleton(tok)
+            hits.append(f"{tok!r} -> {skel!r}")
+            if len(hits) >= 10:
+                break
+    return hits
 
 
 def _decode_tag_block(codepoints: list[int]) -> str:
@@ -60,7 +122,7 @@ def _decode_tag_block(codepoints: list[int]) -> str:
 
 
 def _decode_variation_selectors(codepoints: list[int]) -> str:
-    """Decode Paul Butler-style Variation Selector byte smuggling."""
+    """Decode Variation Selector byte smuggling."""
     raw = bytearray()
     for cp in codepoints:
         if 0xFE00 <= cp <= 0xFE0F:
@@ -142,7 +204,6 @@ def scan_unicode_anomalies(text: str) -> list[UnicodeAnomaly]:
             )
         )
 
-    # Single variation selector next to an emoji can be benign; flag runs or decoded ASCII or >=4 total
     vs_decoded = _decode_variation_selectors(vs_cps)
     if vs_decoded or len(vs_cps) >= 4:
         anomalies.append(

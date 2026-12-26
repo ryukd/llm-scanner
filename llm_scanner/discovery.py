@@ -126,6 +126,31 @@ def _looks_like_tar(header: bytes) -> bool:
     return len(header) >= 265 and header[257:262] == b"ustar"
 
 
+def _looks_like_git_lfs_pointer(header: bytes, size: int) -> bool:
+    return size <= 1024 and header.startswith(b"version https://git-lfs.github.com/spec/v1")
+
+
+def _looks_like_executorch(header: bytes) -> bool:
+    # ExecuTorch .pte / .ptd: 4-byte root offset followed by ET\d\d or FT\d\d at offset 4
+    if len(header) < 8:
+        return False
+    tag = header[4:8]
+    return (
+        len(tag) == 4
+        and tag[:2] in (b"ET", b"FT")
+        and 48 <= tag[2] <= 57
+        and 48 <= tag[3] <= 57
+    )
+
+
+def _looks_like_zlib(header: bytes) -> bool:
+    if len(header) < 2:
+        return False
+    cmf, flg = header[0], header[1]
+    # Standard deflate zlib headers (78 01 / 78 5e / 78 9c / 78 da) passing RFC 1950 checksum
+    return (cmf & 0x0F) == 8 and (cmf >> 4) <= 7 and ((cmf << 8) + flg) % 31 == 0
+
+
 def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
     """Detect file type primarily via magic bytes, falling back to name/extension."""
     ext = path.suffix.lower()
@@ -139,6 +164,10 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
 
     magic_hex = header[:16].hex()
 
+    # Unpulled Git LFS pointers (avoid false INVALID-MAGIC alerts on LFS stubs)
+    if _looks_like_git_lfs_pointer(header, size):
+        return "git_lfs_pointer", magic_hex
+
     # Exact binary magic signatures first (catches disguised/renamed/Ollama blob files!)
     if header.startswith(b"GGUF"):
         return "gguf", magic_hex
@@ -148,6 +177,8 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
         return "hdf5", magic_hex
     if header.startswith(b"\x93NUMPY"):
         return "numpy", magic_hex
+    if _looks_like_executorch(header):
+        return "executorch", magic_hex
     if header.startswith(b"PK\x03\x04") or header.startswith(b"PK\x05\x06"):
         if ext == ".keras":
             return "keras_zip", magic_hex
@@ -162,10 +193,13 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
         return "rar_archive", magic_hex
     if header.startswith(b"\x1f\x8b\x08"):
         return "gzip_archive", magic_hex
+    if header.startswith(b"BZh") and len(header) >= 4 and 49 <= header[3] <= 57:
+        return "bz2_archive", magic_hex
+    if header.startswith(b"\xfd7zXZ\x00"):
+        return "lzma_archive", magic_hex
     if _looks_like_tar(header):
         return "tar_archive", magic_hex
     if header.startswith(b"MZ") and len(header) >= 64:
-        # Verify PE signature or executable ext
         if ext in EXECUTABLE_EXTS or b"PE\x00\x00" in header or b"This program" in header:
             return "pe_executable", magic_hex
     if header.startswith(b"\x7fELF"):
@@ -178,12 +212,20 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
         return "pickle", magic_hex
     if _looks_like_safetensors(header, size):
         return "safetensors", magic_hex
+    if _looks_like_zlib(header) and ext in (".joblib", ".pkl", ".pickle", ".z", ".zlib", ".pt", ".pth", ".bin", ".ckpt", ""):
+        return "zlib_archive", magic_hex
 
     # Extension / filename based types
     if ext == ".gguf":
         return "gguf_invalid", magic_hex
     if ext == ".safetensors":
         return "safetensors_invalid", magic_hex
+    if ext in (".pte", ".ptd"):
+        return "executorch", magic_hex
+    if ext == ".msgpack":
+        return "flax_msgpack", magic_hex
+    if ext in (".sig", ".sigstore", ".asc") or name_lower == "model.sig":
+        return "signature_bundle", magic_hex
     if ext == ".onnx":
         return "onnx", magic_hex
     if name_lower == "saved_model.pb":
@@ -225,9 +267,11 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
     if ext in TEXT_CONFIG_EXTS or name_lower in ("dockerfile", "makefile", ".cursorrules", ".windsurfrules"):
         return "text_config", magic_hex
 
-    # Check if an extensionless Ollama blob is JSON (manifest/config) or text template
+    # Check if an extensionless Ollama blob/manifest is JSON or text template
     stripped = header.lstrip()
     if stripped.startswith(b"{") and b'"' in header[:256]:
+        if b'"schemaVersion"' in header and b'"layers"' in header:
+            return "ollama_manifest", magic_hex
         return "json", magic_hex
     if b"{{" in header or b"{%" in header:
         return "chat_template_file", magic_hex

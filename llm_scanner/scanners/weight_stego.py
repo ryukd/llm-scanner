@@ -1,4 +1,4 @@
-"""High-performance opt-in float32 LSB/mantissa steganography (EvilModel) & weight-distribution scanner."""
+"""High-performance opt-in F32/F16/BF16 LSB/mantissa steganography (EvilModel) & weight-distribution scanner."""
 
 from __future__ import annotations
 
@@ -197,53 +197,126 @@ def _scan_f32_window(
     return findings
 
 
-def _scan_file_f32_tensors(
+def _scan_f16_bf16_window(
+    chunk: bytes,
+    tensor_name: str,
+    dtype: str,
+    file_path: str,
+    model_name: str,
+) -> list[Finding]:
+    """Fast EvilModel 1-byte LSB plane magic carving + NaN/Inf ratio check for F16/BF16 tensors."""
+    findings: list[Finding] = []
+    n2 = (len(chunk) // 2) * 2
+    if n2 < 64:
+        return findings
+    chunk = chunk[:n2]
+
+    # Low byte of each 16-bit float (b0) at C slice speed
+    b0 = memoryview(chunk)[0::2].tobytes()
+    for needle, desc, secondary in PLANE_MAGICS:
+        pos = b0.find(needle)
+        if pos != -1:
+            if secondary is not None:
+                win = b0[pos : pos + 4096]
+                if secondary not in win and b"This program" not in win:
+                    continue
+            findings.append(
+                Finding(
+                    rule_id="WEIGHT-EVILMODEL-STEGO-MAGIC",
+                    severity=Severity.CRITICAL,
+                    category="weight_steganography",
+                    title=f"Embedded {desc} signature inside {dtype} tensor '{tensor_name}' (1-byte LSB)",
+                    description=f"LSB byte-plane extraction from {dtype} weights matched a binary/script signature.",
+                    file_path=file_path,
+                    model_name=model_name,
+                    evidence=f"tensor={tensor_name}, dtype={dtype}, offset={pos}, preview={b0[pos:pos+48]!r}",
+                )
+            )
+            return findings
+
+    # Fast NaN/Inf check on up to 65,536 elements via array('H')
+    sample_bytes = chunk[: min(len(chunk), 65536 * 2)]
+    u16 = array.array("H")
+    u16.frombytes(sample_bytes)
+    is_bf16 = dtype.upper() == "BF16"
+    nan_inf = 0
+    for bits in u16:
+        if is_bf16:
+            if (bits & 0x7F80) == 0x7F80:
+                nan_inf += 1
+        else:
+            if (bits & 0x7C00) == 0x7C00:
+                nan_inf += 1
+    total_vals = len(u16)
+    if nan_inf > 0 and (nan_inf / total_vals) >= 0.005:
+        findings.append(
+            Finding(
+                rule_id="WEIGHT-NAN-INF-ANOMALY",
+                severity=Severity.SUSPICIOUS,
+                category="weight_distribution",
+                title=f"Abnormal NaN/Inf {dtype} values in '{tensor_name}' ({nan_inf}/{total_vals} sampled)",
+                description=f"High ratio of NaN/Inf values in {dtype} weights suggests corruption or embedded non-weight data.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=f"dtype={dtype}, nan_inf={nan_inf}, total_sampled={total_vals}",
+            )
+        )
+    return findings
+
+
+def _scan_file_float_tensors(
     path: Path,
     model_name: str,
-    f32_ranges: list[tuple[str, int, int]],
+    float_ranges: list[tuple[str, str, int, int]],
     budget_bytes: int | None,
 ) -> list[Finding]:
-    """Scan F32 tensor ranges in a file using zero-copy mmap within optional byte budget."""
+    """Scan F32/F16/BF16 tensor ranges in a file using zero-copy mmap within optional byte budget."""
     findings: list[Finding] = []
-    if not f32_ranges:
+    if not float_ranges:
         return findings
 
     file_size = path.stat().st_size
     if file_size == 0:
         return findings
 
-    # Distribute budget evenly across all F32 tensors so every layer gets inspected
     per_tensor_cap: int | None = None
     if budget_bytes is not None and budget_bytes > 0:
-        per_tensor_cap = max(65536, (budget_bytes // max(1, len(f32_ranges))) // 4 * 4)
+        per_tensor_cap = max(65536, (budget_bytes // max(1, len(float_ranges))) // 4 * 4)
 
     try:
         with path.open("rb") as fh:
             with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                for tname, start, end in f32_ranges:
+                for tname, dtype, start, end in float_ranges:
                     if start < 0 or end > file_size or end <= start:
                         continue
                     tlen = end - start
+                    is_f32 = dtype.upper() in ("F32", "FLOAT32")
+                    align = 4 if is_f32 else 2
+
+                    def _check_slice(raw: bytes) -> list[Finding]:
+                        if is_f32:
+                            return _scan_f32_window(raw, tname, str(path), model_name)
+                        return _scan_f16_bf16_window(raw, tname, dtype, str(path), model_name)
+
                     if per_tensor_cap is None or tlen <= per_tensor_cap:
                         pos = start
                         while pos < end:
                             step = min(CHUNK_SIZE, end - pos)
-                            hits = _scan_f32_window(mm[pos : pos + step], tname, str(path), model_name)
+                            hits = _check_slice(mm[pos : pos + step])
                             if hits:
                                 findings.extend(hits)
                                 break
                             pos += step
                     else:
-                        # Sample start, middle, and end windows of this tensor
-                        win = max(16384, (per_tensor_cap // 3) // 4 * 4)
+                        win = max(16384, (per_tensor_cap // 3) // align * align)
                         offsets = [
                             start,
-                            start + ((tlen // 2 - win // 2) // 4) * 4,
+                            start + ((tlen // 2 - win // 2) // align) * align,
                             end - win,
                         ]
                         for off in offsets:
                             off = max(start, min(off, end - win))
-                            hits = _scan_f32_window(mm[off : off + win], tname, str(path), model_name)
+                            hits = _check_slice(mm[off : off + win])
                             if hits:
                                 findings.extend(hits)
                                 break
@@ -262,24 +335,24 @@ def scan_weights_unit(
     budget_mb: int = 64,
     full_scan: bool = False,
 ) -> list[Finding]:
-    """Optional high-speed F32 LSB/mantissa stego & weight-distribution scan across GGUF & Safetensors."""
+    """Optional high-speed F32/F16/BF16 LSB/mantissa stego & weight-distribution scan across GGUF & Safetensors."""
     findings: list[Finding] = []
     budget_bytes = None if full_scan else max(1, budget_mb) * 1024 * 1024
 
     for path, parsed in gguf_map.items():
-        f32_ranges = [
-            (t.name, parsed.data_offset + t.offset, parsed.data_offset + t.offset + t.nbytes)
+        float_ranges = [
+            (t.name, t.type_name, parsed.data_offset + t.offset, parsed.data_offset + t.offset + t.nbytes)
             for t in parsed.tensors
-            if t.type_name == "F32" and t.nbytes and t.nbytes >= 64
+            if t.type_name in ("F32", "F16", "BF16") and t.nbytes and t.nbytes >= 64
         ]
-        findings.extend(_scan_file_f32_tensors(path, unit.name, f32_ranges, budget_bytes))
+        findings.extend(_scan_file_float_tensors(path, unit.name, float_ranges, budget_bytes))
 
     for path, parsed_st in safetensors_map.items():
-        f32_ranges = [
-            (t.name, t.abs_start, t.abs_end)
+        float_ranges = [
+            (t.name, t.dtype.upper(), t.abs_start, t.abs_end)
             for t in parsed_st.tensors
-            if t.dtype.upper() in ("F32", "FLOAT32") and (t.abs_end - t.abs_start) >= 64
+            if t.dtype.upper() in ("F32", "FLOAT32", "F16", "FLOAT16", "BF16", "BFLOAT16") and (t.abs_end - t.abs_start) >= 64
         ]
-        findings.extend(_scan_file_f32_tensors(path, unit.name, f32_ranges, budget_bytes))
+        findings.extend(_scan_file_float_tensors(path, unit.name, float_ranges, budget_bytes))
 
     return findings

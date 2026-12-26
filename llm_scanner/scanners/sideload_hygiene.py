@@ -11,6 +11,9 @@ from ..rules import RuleSet
 from ..unicode_utils import scan_unicode_anomalies
 from .python_config import scan_python_source
 
+VALID_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$", re.IGNORECASE)
+MODELFILE_PATH_DIRECTIVE_RE = re.compile(r"(?im)^\s*(FROM|ADAPTER)\s+([^\r\n]+)")
+
 AGENT_INSTRUCTION_FILES = {
     "claude.md",
     "agents.md",
@@ -55,6 +58,88 @@ def scan_sideload_and_hygiene_unit(unit: ModelUnit, rules: RuleSet | None = None
     for fi in unit.files:
         name_lower = fi.path.name.lower()
         parts_lower = [p.lower() for p in fi.path.parts]
+
+        # 0. Clean Git LFS pointer detection & OpenSSF model-signing bundle visibility
+        if fi.detected_type == "git_lfs_pointer":
+            findings.append(
+                Finding(
+                    rule_id="GIT-LFS-POINTER",
+                    severity=Severity.LOW,
+                    category="format",
+                    title=f"Unpulled Git LFS pointer stub: {fi.path.name}",
+                    description="File is a Git LFS text pointer rather than downloaded binary weights (run `git lfs pull`).",
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                    evidence=f"size={fi.size} bytes",
+                )
+            )
+            continue
+
+        if fi.detected_type == "signature_bundle":
+            findings.append(
+                Finding(
+                    rule_id="PROVENANCE-SIGNATURE-PRESENT",
+                    severity=Severity.INFO,
+                    category="provenance",
+                    title=f"Cryptographic signature/provenance bundle present: {fi.path.name}",
+                    description="Model includes a signature artifact (e.g. OpenSSF Model Signing / Sigstore / GPG); verify offline against publisher identity.",
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                )
+            )
+            continue
+
+        # 0b. Ollama manifest layer digest path traversal (CVE-2026-103663) & Modelfile FROM/ADAPTER traversal
+        if fi.detected_type == "ollama_manifest":
+            try:
+                mdata = json.loads(fi.path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                mdata = {}
+            if isinstance(mdata, dict):
+                digests: list[str] = []
+                cfg = mdata.get("config")
+                if isinstance(cfg, dict) and isinstance(cfg.get("digest"), str):
+                    digests.append(cfg["digest"])
+                for layer in mdata.get("layers", []):
+                    if isinstance(layer, dict) and isinstance(layer.get("digest"), str):
+                        digests.append(layer["digest"])
+                bad_digests = [d for d in digests if not VALID_DIGEST_RE.match(d)]
+                if bad_digests:
+                    findings.append(
+                        Finding(
+                            rule_id="OLLAMA-MANIFEST-DIGEST-TRAVERSAL",
+                            severity=Severity.CRITICAL,
+                            category="path_traversal",
+                            title=f"Malformed or path-traversal digest in Ollama manifest '{fi.path.name}' (CVE-2026-103663)",
+                            description="Ollama manifest digest does not match strict sha256:<64-hex> format.",
+                            file_path=str(fi.path),
+                            model_name=unit.name,
+                            evidence=", ".join(bad_digests[:5])[:240],
+                        )
+                    )
+            continue
+
+        if fi.detected_type == "modelfile":
+            try:
+                mf_txt = fi.path.read_text(encoding="utf-8", errors="replace")
+                for m_dir in MODELFILE_PATH_DIRECTIVE_RE.finditer(mf_txt):
+                    directive, target_ref = m_dir.group(1).upper(), m_dir.group(2).strip().strip('"\'')
+                    if ".." in target_ref.replace("\\", "/").split("/") or target_ref.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[/\\]", target_ref):
+                        findings.append(
+                            Finding(
+                                rule_id="MODELFILE-PATH-TRAVERSAL",
+                                severity=Severity.HIGH,
+                                category="path_traversal",
+                                title=f"Ollama Modelfile {directive} references escaping/absolute host path",
+                                description="Modelfile references a file path outside the local model directory.",
+                                file_path=str(fi.path),
+                                model_name=unit.name,
+                                evidence=f"{directive} {target_ref}"[:220],
+                            )
+                        )
+            except OSError:
+                pass
+            continue
 
         # 1. Symlink / NTFS junction escaping root
         if fi.is_symlink and fi.symlink_escapes:

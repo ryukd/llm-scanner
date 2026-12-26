@@ -111,6 +111,7 @@ class ScanReport:
     findings: list[Finding] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     options: dict[str, Any] = field(default_factory=dict)
+    model_inventory: list[dict[str, Any]] = field(default_factory=list)
 
     def counts_by_severity(self) -> dict[str, int]:
         counts = {sev.label: 0 for sev in reversed(Severity)}
@@ -145,6 +146,7 @@ class ScanReport:
             "severity_counts": self.counts_by_severity(),
             "exit_code": self.exit_code(),
             "options": self.options,
+            "model_inventory": self.model_inventory,
             "templates_extracted": [t.to_dict() for t in self.templates_extracted],
             "findings": [f.to_dict() for f in self.findings],
             "errors": self.errors,
