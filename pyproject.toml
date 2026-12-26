@@ -7,7 +7,7 @@ name = "llm-scanner"
 version = "1.0.0"
 description = "Zero-execution static security scanner for local LLM models, shards, chat templates, and ML supply-chain artifacts."
 readme = "README.md"
-license = "AGPL-3.0-only"
+license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []

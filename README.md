@@ -150,6 +150,6 @@ python -m unittest discover -s tests -v
 
 ## License
 
-This project is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only). See [LICENSE](LICENSE) for the full license text.
+This project is licensed under the PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`). See [LICENSE](LICENSE) for the full license text. Commercial use is not permitted under this license.
 
 For commercial licensing inquiries, please open an issue on GitHub Issues.
