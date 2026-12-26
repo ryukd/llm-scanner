@@ -28,6 +28,6 @@ jobs:
 
       - name: Verify editable package install and CLI
         run: |
-          pip install -e . --no-build-isolation --no-deps
+          pip install -e . --no-deps
           llm-scanner --version
           llm-scanner scan --list-scanners
