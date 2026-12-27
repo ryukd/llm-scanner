@@ -1,5 +1,7 @@
 # LLM Scanner
 
+> **\*ALWAYS AUDIT WHATEVER YOU'RE DOWNLOADING NOWADAYS, INCLUDING THIS TOOL, BEFORE EVEN THINKING OF RUNNING IT!**
+
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#installation--quick-start)
 [![Version](https://img.shields.io/badge/version-2.0.0-informational.svg)](CHANGELOG.md)
