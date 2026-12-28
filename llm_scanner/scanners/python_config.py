@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import re
 from pathlib import Path
@@ -15,10 +16,24 @@ from .safetensors import _is_path_traversal, load_json_detect_duplicates
 
 HF_CONFIG_JSON_NAMES = {
     "config.json",
+    "params.json",
+    "model_config.json",
+    "engine_config.json",
     "adapter_config.json",
     "tokenizer_config.json",
+    "tokenizer_special_tokens.json",
     "model_index.json",
     "generation_config.json",
+    "quantize_config.json",
+    "quant_config.json",
+    "quantization_config.json",
+    "scheduler_config.json",
+    "text_encoder_config.json",
+    "vision_config.json",
+    "audio_config.json",
+    "safety_checker_config.json",
+    "training_args.json",
+    "trainer_state.json",
     "preprocessor_config.json",
     "processor_config.json",
     "image_processor_config.json",
@@ -26,6 +41,22 @@ HF_CONFIG_JSON_NAMES = {
     "feature_extractor_config.json",
     "speaker_embeddings_path.json",
 }
+
+TOKENIZER_JSON_AUX_NAMES = {
+    "added_tokens.json",
+    "special_tokens_map.json",
+    "vocab.json",
+}
+
+TOKENIZER_TEXT_NAMES = {
+    "vocab.txt",
+    "merges.txt",
+}
+
+TOKEN_FAST_SMUGGLE_RE = re.compile(
+    r"[\U000E0000-\U000E007F\uFE00-\uFE0F\U000E0100-\U000E01EF\u2062\u2064\u202E]|https?://",
+    re.IGNORECASE,
+)
 
 STANDARD_ATTN_IMPLS = {
     "",
@@ -595,6 +626,172 @@ def _extract_first_string_field(submsg: bytes) -> str:
     return ""
 
 
+def _check_vocab_token(label: str, s: str) -> str | None:
+    """Fast low-FP check for Unicode smuggling, bidi overrides, URLs, or huge non-whitespace tokens."""
+    if not s:
+        return None
+    if TOKEN_FAST_SMUGGLE_RE.search(s):
+        anoms = [
+            a
+            for a in scan_unicode_anomalies(s)
+            if (
+                (a.kind == "unicode_tag_smuggling" and a.count >= 4)
+                or (a.kind == "variation_selector_smuggling" and (a.decoded_payload or a.count >= 6))
+                or a.kind == "sneaky_bits_smuggling"
+                or (a.kind == "bidi_override" and len(s) > 1)
+            )
+        ]
+        if anoms:
+            return f"{label} ({anoms[0].kind}: {(anoms[0].decoded_payload or anoms[0].sample)[:100]})"
+        if URL_RE.search(s):
+            return f"{label} (embedded URL: {s[:100]!r})"
+    if len(s) > 180 and s.strip():
+        return f"{label} (oversized token len={len(s)}: {s[:80]!r})"
+    return None
+
+
+def _scan_tekken_json(path: Path, model_name: str) -> list[Finding]:
+    """Audit Mistral/NemoChonk tekken.json tokenizer files for dup keys, Unicode smuggling, and URL tokens."""
+    findings: list[Finding] = []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        data, dup_keys = load_json_detect_duplicates(raw)
+    except (OSError, json.JSONDecodeError):
+        return findings
+    if dup_keys:
+        findings.append(
+            Finding(
+                rule_id="CONFIG-DUPLICATE-JSON-KEY",
+                severity=Severity.HIGH,
+                category="parser_differential",
+                title=f"Duplicate JSON keys in {path.name}",
+                description="Duplicate keys in tekken.json can cause parser differentials across loaders.",
+                file_path=str(path),
+                model_name=model_name,
+                evidence=", ".join(dup_keys[:8]),
+            )
+        )
+    if not isinstance(data, dict):
+        return findings
+    hits: list[str] = []
+    for section in ("special_tokens", "vocab"):
+        items = data.get(section)
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items[:350_000]):
+            if len(hits) >= 20:
+                break
+            if not isinstance(item, dict):
+                continue
+            tok = item.get("token_str")
+            if isinstance(tok, str):
+                h = _check_vocab_token(f"{section}[{idx}]", tok)
+                if h:
+                    hits.append(h)
+    if hits:
+        findings.append(
+            Finding(
+                rule_id="TOKENIZER-TEKKEN-POISON",
+                severity=Severity.HIGH,
+                category="tokenizer_poisoning",
+                title=f"Suspicious token(s) in {path.name} ({len(hits)} flagged)",
+                description="tekken.json contains invisible Unicode smuggling, bidi overrides, URLs, or oversized non-whitespace tokens.",
+                file_path=str(path),
+                model_name=model_name,
+                evidence="; ".join(hits[:5])[:300],
+            )
+        )
+    return findings
+
+
+def _scan_aux_tokenizer_file(path: Path, model_name: str) -> list[Finding]:
+    """Audit added_tokens.json, special_tokens_map.json, vocab.json, vocab.txt, merges.txt, and tiktoken.model."""
+    findings: list[Finding] = []
+    name_lower = path.name.lower()
+    hits: list[str] = []
+
+    if name_lower in TOKENIZER_JSON_AUX_NAMES:
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            data, dup_keys = load_json_detect_duplicates(raw)
+        except (OSError, json.JSONDecodeError):
+            return findings
+        if dup_keys:
+            findings.append(
+                Finding(
+                    rule_id="CONFIG-DUPLICATE-JSON-KEY",
+                    severity=Severity.HIGH,
+                    category="parser_differential",
+                    title=f"Duplicate JSON keys in {path.name}",
+                    description=f"Duplicate keys in {path.name} can create tokenizer parser differentials.",
+                    file_path=str(path),
+                    model_name=model_name,
+                    evidence=", ".join(dup_keys[:8]),
+                )
+            )
+        if isinstance(data, dict):
+            for k, v in list(data.items())[:350_000]:
+                if len(hits) >= 20:
+                    break
+                if name_lower in ("added_tokens.json", "vocab.json") and isinstance(k, str):
+                    h = _check_vocab_token(f"key:{k[:24]!r}", k)
+                    if h:
+                        hits.append(h)
+                elif name_lower == "special_tokens_map.json":
+                    vals = v if isinstance(v, list) else [v]
+                    for item in vals:
+                        txt = item.get("content") if isinstance(item, dict) else item
+                        if isinstance(txt, str):
+                            h = _check_vocab_token(f"{k}", txt)
+                            if h:
+                                hits.append(h)
+    elif name_lower in TOKENIZER_TEXT_NAMES:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh, 1):
+                    if idx > 400_000 or len(hits) >= 20:
+                        break
+                    s = line.rstrip("\r\n")
+                    h = _check_vocab_token(f"L{idx}", s)
+                    if h:
+                        hits.append(h)
+        except OSError:
+            return findings
+    elif name_lower == "tiktoken.model" or name_lower.endswith(".tiktoken"):
+        try:
+            with path.open("r", encoding="ascii", errors="replace") as fh:
+                for idx, line in enumerate(fh, 1):
+                    if idx > 400_000 or len(hits) >= 20:
+                        break
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        decoded = base64.b64decode(parts[0], validate=True).decode("utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    h = _check_vocab_token(f"rank={parts[1]}", decoded)
+                    if h:
+                        hits.append(h)
+        except OSError:
+            return findings
+
+    if hits:
+        findings.append(
+            Finding(
+                rule_id="TOKENIZER-POISONED-TOKENS",
+                severity=Severity.HIGH,
+                category="tokenizer_poisoning",
+                title=f"Suspicious token(s) in {path.name} ({len(hits)} flagged)",
+                description=f"{path.name} contains invisible Unicode smuggling, bidi overrides, URLs, or oversized non-whitespace tokens.",
+                file_path=str(path),
+                model_name=model_name,
+                evidence="; ".join(hits[:5])[:300],
+            )
+        )
+    return findings
+
+
 def _scan_tokenizer_json(path: Path, model_name: str) -> list[Finding]:
     """Audit Hugging Face tokenizer.json for poisoned normalizers, added_tokens, and Unicode smuggling."""
     findings: list[Finding] = []
@@ -698,6 +895,19 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
 
         if fi.detected_type == "json" and name_lower == "tokenizer.json" and fi.size <= 64 * 1024 * 1024:
             findings.extend(_scan_tokenizer_json(fi.path, unit.name))
+            continue
+
+        if fi.detected_type == "json" and name_lower == "tekken.json" and fi.size <= 64 * 1024 * 1024:
+            findings.extend(_scan_tekken_json(fi.path, unit.name))
+            continue
+
+        if (
+            (fi.detected_type == "json" and name_lower in TOKENIZER_JSON_AUX_NAMES)
+            or name_lower in TOKENIZER_TEXT_NAMES
+            or name_lower == "tiktoken.model"
+            or name_lower.endswith(".tiktoken")
+        ) and fi.size <= 64 * 1024 * 1024:
+            findings.extend(_scan_aux_tokenizer_file(fi.path, unit.name))
             continue
 
         if fi.detected_type == "json" and (name_lower in HF_CONFIG_JSON_NAMES or name_lower.endswith("_path.json")):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-scanner"
-version = "2.1.0"
+version = "2.1.2"
 description = "Zero-execution static security scanner for local LLM models, shards, chat templates, and ML supply-chain artifacts."
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"

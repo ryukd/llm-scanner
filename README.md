@@ -4,12 +4,12 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#installation--quick-start)
-[![Version](https://img.shields.io/badge/version-2.1.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.1.2-informational.svg)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
 
 A standalone, **zero-execution**, pure-Python (3.12+ standard library only) security scanner for local LLMs, multi-shard model files, chat templates, and ML supply-chain artifacts across **GGUF**, **Strata** (`.strata`), **Safetensors**, **PyTorch/pickle**, **ONNX**, **Ollama**, **ExecuTorch**, **CoreML**, **Flax/JAX**, and **Hugging Face** formats.
 
-It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.1.0 release notes.
+It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.1.2 release notes.
 
 ---
 
@@ -61,7 +61,7 @@ It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`
   - `CVE-2026-12498` (`speaker_embeddings_path.json` / `*_path.json` path traversal).
   - `CVE-2026-15225` (`transformers_weights` path traversal).
   - `auto_map` (including cross-repo `org/repo--module.Class` as `CRITICAL`), `custom_pipelines`, multimodal `preprocessor_config.json`/`processor_config.json`, `adapter_config.json`, and **weightless stub-repo code traps**.
-- **Tokenizer poisoning & Unicode smuggling auto-decode:** Audits `tokenizer.json` (`added_tokens`, `normalizer`) and SentencePiece `tokenizer.model` protobuf pieces; detects and **automatically decodes** invisible **Unicode Tag Block (`U+E0000–U+E007F`)**, **Variation Selectors (`U+FE00–U+FE0F`, `U+E0100–U+E01EF`)**, and **Sneaky Bits (`U+2062`/`U+2064`)** straight into readable ASCII, plus bidi overrides (`U+202E`).
+- **Tokenizer poisoning & Unicode smuggling auto-decode:** Audits `tokenizer.json` (`added_tokens`, `normalizer`), Mistral `tekken.json`, `added_tokens.json`, `special_tokens_map.json`, `vocab.json`/`vocab.txt`, `merges.txt`, `tiktoken.model`, and SentencePiece `tokenizer.model` protobuf pieces; detects and **automatically decodes** invisible **Unicode Tag Block (`U+E0000–U+E007F`)**, **Variation Selectors (`U+FE00–U+FE0F`, `U+E0100–U+E01EF`)**, and **Sneaky Bits (`U+2062`/`U+2064`)** straight into readable ASCII, plus bidi overrides (`U+202E`).
 - **Graph & Edge Formats (pure stdlib inspection):** ONNX (`external_data` path traversal, `PyFunc`/custom domains, `metadata_props`, ShadowLogic `If`/`Loop`/`Scan` control-flow nodes), Keras `.keras`/`.h5` `Lambda` layers, TF `saved_model.pb` dangerous ops, ExecuTorch `.pte`/`.ptd` FlatBuffer header/bounds (`CVE-2025-54949..54952`), CoreML `.mlmodel` custom layers, Flax/JAX `.msgpack` embedded pickles, OpenVINO `.xml` XXE/extensions, and opaque compiled TensorRT `.engine`/`.plan` warnings.
 
 ### 6. Side-Loads, Ollama Manifests, Repo Hygiene & AI-Agent Injection

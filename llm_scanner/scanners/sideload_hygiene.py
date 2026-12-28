@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -12,6 +13,10 @@ from ..unicode_utils import scan_unicode_anomalies
 from .python_config import scan_python_source
 
 VALID_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$", re.IGNORECASE)
+CHECKSUM_FILE_NAMES = {"sha256sums", "sha256sums.txt", "checksums.txt", "checksums.sha256"}
+CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+# shortcut: verify sibling files <= 128 MiB so 50GB+ weight checks stay fast; raise if full weight hashing is requested
+MAX_CHECKSUM_VERIFY_BYTES = 128 * 1024 * 1024
 MODELFILE_PATH_DIRECTIVE_RE = re.compile(r"(?im)^\s*(FROM|ADAPTER)\s+([^\r\n]+)")
 
 AGENT_INSTRUCTION_FILES = {
@@ -117,6 +122,100 @@ def scan_sideload_and_hygiene_unit(unit: ModelUnit, rules: RuleSet | None = None
                             evidence=", ".join(bad_digests[:5])[:240],
                         )
                     )
+            continue
+
+        # 0c. Checksum manifest verification (SHA256SUMS / SHA256SUMS.txt / checksums.txt)
+        if name_lower in CHECKSUM_FILE_NAMES and fi.size <= 1024 * 1024:
+            try:
+                cs_lines = fi.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                cs_lines = []
+            verified_n = 0
+            missing_n = 0
+            skipped_large_n = 0
+            bad_entries: list[str] = []
+            mismatches: list[str] = []
+            base_dir = fi.path.parent.resolve()
+            for raw_line in cs_lines:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                m_cs = CHECKSUM_LINE_RE.match(line)
+                if not m_cs:
+                    continue
+                exp_hex = m_cs.group(1).lower()
+                rel_name = m_cs.group(2).strip()
+                norm = rel_name.replace("\\", "/")
+                if norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm) or ".." in norm.split("/"):
+                    bad_entries.append(rel_name)
+                    continue
+                target_fp = (base_dir / rel_name).resolve()
+                try:
+                    target_fp.relative_to(base_dir)
+                except ValueError:
+                    bad_entries.append(rel_name)
+                    continue
+                if not target_fp.is_file():
+                    missing_n += 1
+                    continue
+                try:
+                    tsz = target_fp.stat().st_size
+                except OSError:
+                    continue
+                if tsz > MAX_CHECKSUM_VERIFY_BYTES:
+                    skipped_large_n += 1
+                    continue
+                h = hashlib.sha256()
+                try:
+                    with target_fp.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                            h.update(chunk)
+                except OSError:
+                    continue
+                act_hex = h.hexdigest()
+                if act_hex != exp_hex:
+                    mismatches.append(f"{rel_name} (exp={exp_hex[:12]}.. got={act_hex[:12]}..)")
+                else:
+                    verified_n += 1
+            if bad_entries:
+                findings.append(
+                    Finding(
+                        rule_id="CHECKSUM-PATH-TRAVERSAL",
+                        severity=Severity.HIGH,
+                        category="path_traversal",
+                        title=f"Path-traversal entries in {fi.path.name}",
+                        description="Checksum manifest references paths escaping the model directory.",
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence=", ".join(bad_entries[:5])[:240],
+                    )
+                )
+            if mismatches:
+                findings.append(
+                    Finding(
+                        rule_id="CHECKSUM-SHA256-MISMATCH",
+                        severity=Severity.CRITICAL,
+                        category="integrity",
+                        title=f"SHA-256 mismatch against {fi.path.name} ({len(mismatches)} file(s))",
+                        description="One or more model/config/tokenizer files do not match the published SHA-256 digest (tampering or corruption).",
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence="; ".join(mismatches[:5])[:300],
+                    )
+                )
+            elif verified_n > 0:
+                findings.append(
+                    Finding(
+                        rule_id="CHECKSUM-MANIFEST-VERIFIED",
+                        severity=Severity.INFO,
+                        category="provenance",
+                        title=f"Verified {verified_n} file hash(es) against {fi.path.name}",
+                        description="All checked sibling artifacts matched their published SHA-256 digests.",
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence=f"verified={verified_n}, missing={missing_n}, skipped_large={skipped_large_n}",
+                    )
+                )
             continue
 
         if fi.detected_type == "modelfile":

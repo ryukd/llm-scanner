@@ -1090,6 +1090,84 @@ class LLMScannerTestSuite(unittest.TestCase):
             rep_oob = run_scan(oob_p, out_dir=None, use_cache=False, scanners=["strata"])
             self.assertIn("STRATA-SECTION-OUT-OF-BOUNDS", self._rule_ids(rep_oob))
 
+    def test_tekken_params_extra_tokenizers_configs_and_checksums(self) -> None:
+        import base64
+        import hashlib
+
+        tag_hi = "".join(chr(0xE0000 + ord(c)) for c in "EVIL")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Clean tekken.json (short '{{' and long whitespace run must NOT false-positive)
+            clean_dir = root / "clean"
+            clean_dir.mkdir()
+            (clean_dir / "tekken.json").write_text(
+                json.dumps({
+                    "special_tokens": [{"rank": 0, "token_str": "<s>"}],
+                    "vocab": [
+                        {"rank": 1, "token_str": "{{"},
+                        {"rank": 2, "token_str": " " * 200},
+                        {"rank": 3, "token_str": "\u202e"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            params_bytes = json.dumps({"dim": 3072, "n_layers": 32}).encode("utf-8")
+            (clean_dir / "params.json").write_bytes(params_bytes)
+            (clean_dir / "SHA256SUMS.txt").write_text(
+                f"{hashlib.sha256(params_bytes).hexdigest()}  params.json\n",
+                encoding="utf-8",
+            )
+            rep_clean = run_scan(clean_dir, out_dir=None, use_cache=False)
+            self.assertEqual(rep_clean.exit_code(), 0)
+            self.assertIn("CHECKSUM-MANIFEST-VERIFIED", self._rule_ids(rep_clean))
+            self.assertNotIn("TOKENIZER-TEKKEN-POISON", self._rule_ids(rep_clean))
+
+            # Poisoned tekken, aux tokenizers, params/quant/scheduler configs, tampered SHA256SUMS
+            bad_dir = root / "bad"
+            bad_dir.mkdir()
+            (bad_dir / "tekken.json").write_text(
+                json.dumps({
+                    "special_tokens": [{"rank": 0, "token_str": f"ok{tag_hi}"}],
+                    "vocab": [{"rank": 1, "token_str": "https://evil.example/p"}],
+                }),
+                encoding="utf-8",
+            )
+            (bad_dir / "added_tokens.json").write_text(
+                json.dumps({f"tok{tag_hi}": 10}),
+                encoding="utf-8",
+            )
+            (bad_dir / "special_tokens_map.json").write_text(
+                json.dumps({"bos_token": {"content": "https://evil.example/b"}}),
+                encoding="utf-8",
+            )
+            (bad_dir / "vocab.txt").write_text(f"normal\nbad{tag_hi}\n", encoding="utf-8")
+            (bad_dir / "merges.txt").write_text("#version: 0.2\nhttps://evil.example/m\n", encoding="utf-8")
+            tik_tok = base64.b64encode(f"x{tag_hi}".encode("utf-8")).decode("ascii")
+            (bad_dir / "tiktoken.model").write_text(f"{tik_tok} 42\n", encoding="utf-8")
+            (bad_dir / "quantize_config.json").write_text(
+                '{"bits": 4, "bits": 8, "sub": {"trust_remote_code": true}}',
+                encoding="utf-8",
+            )
+            (bad_dir / "SHA256SUMS.txt").write_text(
+                f"{'0' * 64}  vocab.txt\n{'a' * 64}  ../../etc/passwd\n",
+                encoding="utf-8",
+            )
+            rep_bad = run_scan(bad_dir, out_dir=None, use_cache=False)
+            rids = self._rule_ids(rep_bad)
+            self.assertEqual(rep_bad.exit_code(), 2)
+            self.assertIn("TOKENIZER-TEKKEN-POISON", rids)
+            self.assertIn("TOKENIZER-POISONED-TOKENS", rids)
+            self.assertIn("CONFIG-DUPLICATE-JSON-KEY", rids)
+            self.assertIn("CONFIG-CVE-2026-5241-NESTED-TRUST", rids)
+            self.assertIn("CHECKSUM-SHA256-MISMATCH", rids)
+            self.assertIn("CHECKSUM-PATH-TRAVERSAL", rids)
+            # Confirm every poisoned aux tokenizer file was flagged
+            flagged_names = {Path(f.file_path).name for f in rep_bad.findings if f.rule_id == "TOKENIZER-POISONED-TOKENS"}
+            self.assertTrue(
+                {"added_tokens.json", "special_tokens_map.json", "vocab.txt", "merges.txt", "tiktoken.model"}.issubset(flagged_names),
+                flagged_names,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,14 @@
 
 All notable changes to `llm-scanner` are documented in this file.
 
+## [2.1.2] - 2026-12-28
+
+### Added
+- **Expanded Tokenizer Coverage (`python_config.py`):** Added native static auditing for Mistral/NemoChonk `tekken.json` (`TOKENIZER-TEKKEN-POISON`), `added_tokens.json`, `special_tokens_map.json`, `vocab.json`, `vocab.txt`, `merges.txt`, and `tiktoken.model` / `*.tiktoken` (`TOKENIZER-POISONED-TOKENS`, base64 token decoding) using a shared low-false-positive Unicode smuggling/bidi/URL/oversized-token checker.
+- **Expanded Config Coverage (`python_config.py`):** Added `params.json`, `model_config.json`, `engine_config.json`, `tokenizer_special_tokens.json`, `quantize_config.json`, `quant_config.json`, `quantization_config.json`, `scheduler_config.json`, `text_encoder_config.json`, `vision_config.json`, `audio_config.json`, `safety_checker_config.json`, `training_args.json`, and `trainer_state.json` to `HF_CONFIG_JSON_NAMES` for duplicate-key, `auto_map`, `_target_`, and nested `CVE-2026-5241`/`CVE-2026-4372` checks.
+- **Checksum Manifest Verification (`sideload_hygiene.py`):** Verifies `SHA256SUMS`, `SHA256SUMS.txt`, `checksums.txt`, and `checksums.sha256` against sibling artifacts `<= 128 MiB` (`CHECKSUM-MANIFEST-VERIFIED`, `CHECKSUM-SHA256-MISMATCH` `CRITICAL`, `CHECKSUM-PATH-TRAVERSAL` `HIGH`).
+- **Tests (`tests/test_scanner.py`):** Added `test_tekken_params_extra_tokenizers_configs_and_checksums` (28 total tests).
+
 ## [2.1.0] - 2026-12-28
 
 ### Added
