@@ -996,6 +996,7 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
         for f in unit.files
         if f.detected_type in (
             "gguf",
+            "strata",
             "safetensors",
             "onnx",
             "tf_savedmodel",

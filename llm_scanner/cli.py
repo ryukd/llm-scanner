@@ -36,11 +36,13 @@ from .scanners.pickle_archive import scan_pickle_and_archives_unit
 from .scanners.python_config import scan_python_and_configs_unit
 from .scanners.safetensors import scan_safetensors_unit
 from .scanners.sideload_hygiene import scan_sideload_and_hygiene_unit
+from .scanners.strata import StrataParseError, parse_strata_file, scan_strata_unit
 from .scanners.weight_stego import scan_weights_unit
 from .upstream import check_unit_against_upstream
 
 SCANNER_REGISTRY: dict[str, str] = {
     "gguf": "GGUF v2/v3 all-shard parser, duplicate KV, Mir2k trailing payload, CVE-2026-33298/7482, vocab poisoning",
+    "strata": "Strata (.strata) container header/section bounds, SHA-256 metadata integrity, slack/gap/trailing payloads",
     "chat_template": "Multi-source chat-template extractor, SSTI, homoglyphs, aliasing, thinking injection, cross-diff",
     "safetensors": "Safetensors duplicate JSON keys, gap/overlap/trailing bytes, weight_map path traversal",
     "pickle": "Abstract pickle VM (memo/BUILD/multi-stream), compressed joblib, raw ZIP CVE-2025-1889/1944/1945/10156, skops, NumPy",
@@ -122,6 +124,12 @@ def _scan_single_unit(
         if "safetensors" in enabled_scanners:
             findings.extend(st_findings)
         templates.extend(st_templates)
+
+    if "strata" in enabled_scanners or "chat_template" in enabled_scanners:
+        sr_findings, sr_templates, _ = scan_strata_unit(unit)
+        if "strata" in enabled_scanners:
+            findings.extend(sr_findings)
+        templates.extend(sr_templates)
 
     if "chat_template" in enabled_scanners:
         ng_templates, ng_findings = extract_non_gguf_templates(unit)
@@ -399,6 +407,23 @@ def run_inspect(target: Path, show_template: bool = True) -> int:
             print("Tensor Types:  " + ", ".join(f"{k}={v}" for k, v in dtypes.most_common(10)))
             if parsed_st.metadata:
                 print(f"__metadata__:  {parsed_st.metadata}")
+    elif fi.detected_type == "strata":
+        try:
+            parsed_sr = parse_strata_file(fi.path)
+        except (StrataParseError, OSError) as exc:
+            print(f"Strata Parse Error: {exc}")
+            return 2
+        print(
+            f"Strata Version: v{parsed_sr.format_version} | Type: {parsed_sr.file_type} | "
+            f"Header: {parsed_sr.header_size:,} B | Manifest: {parsed_sr.manifest_offset:#x} ({parsed_sr.manifest_size:,} B) | "
+            f"Sections: {parsed_sr.section_count}"
+        )
+        print(f"Manifest SHA256: {parsed_sr.manifest_sha256_hex}")
+        for sec in parsed_sr.sections:
+            print(
+                f"  sec[{sec.index}] id={sec.sec_id} flags={sec.flags} "
+                f"off={sec.offset:#x} size={sec.size:,} B sha256={sec.sha256_hex[:16]}.."
+            )
     elif fi.detected_type in ("zip_archive", "keras_zip", "skops", "numpy_zip"):
         try:
             with zipfile.ZipFile(fi.path, "r") as zf:

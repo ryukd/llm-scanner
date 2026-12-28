@@ -177,6 +177,8 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
     # Exact binary magic signatures first (catches disguised/renamed/Ollama blob files!)
     if header.startswith(b"GGUF"):
         return "gguf", magic_hex
+    if header.startswith(b"STRATA\x00\x01"):
+        return "strata", magic_hex
     if header.startswith(b"ggml") or header.startswith(b"ggmf") or header.startswith(b"ggjt"):
         return "ggml_legacy", magic_hex
     if header.startswith(b"\x89HDF\r\n\x1a\n"):
@@ -224,6 +226,8 @@ def sniff_file_type(path: Path, size: int) -> tuple[str, str]:
     # Extension / filename based types
     if ext == ".gguf":
         return "gguf_invalid", magic_hex
+    if ext == ".strata":
+        return "strata_invalid", magic_hex
     if ext == ".safetensors":
         return "safetensors_invalid", magic_hex
     if ext in (".pte", ".ptd"):
@@ -349,6 +353,8 @@ def _infer_layout(files: list[FileInfo]) -> str:
         if any(f.shard_count and f.shard_count > 1 for f in files):
             return "gguf-sharded"
         return "gguf"
+    if "strata" in types or "strata_invalid" in types:
+        return "strata"
     if "safetensors" in types or "model.safetensors.index.json" in names:
         if "measurement.json" in names:
             return "exl2"

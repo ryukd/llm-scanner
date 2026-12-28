@@ -1052,7 +1052,7 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
         ext = fi.path.suffix.lower()
 
         # CVE-2025-10155: Extension masquerading (pickle/ZIP/7z/compressed disguised as safe weight format!)
-        if ext in (".safetensors", ".gguf", ".json", ".txt", ".md") and fi.detected_type in (
+        if ext in (".safetensors", ".gguf", ".strata", ".json", ".txt", ".md") and fi.detected_type in (
             "pickle",
             "zip_archive",
             "sevenzip",

@@ -2,6 +2,14 @@
 
 All notable changes to `llm-scanner` are documented in this file.
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- **Strata (`.strata`) Container Scanner (`scanners/strata.py`):** Zero-execution bounds-checked parser for `STRATA\x00\x01` headers and 64-byte section tables with duplicate/OOB/overlap checks, header slack padding (`STRATA-HEADER-SLACK-BYTES`), non-zero gaps (`STRATA-NONZERO-GAP-BYTES`), and trailing payload detection (`STRATA-TRAILING-BYTES`).
+- **Strata Manifest & Integrity Verification:** Verifies the footer manifest SHA-256 digest (`manifest_offset`, `manifest_size`, `manifest_sha256`), decompresses zstd-encoded JSON manifests when `compression.zstd` (Python 3.14+) or optional `zstandard`/`pyzstd` is available, verifies SHA-256 digests on small/metadata sections (`<= 4 MiB`), audits embedded JSON for duplicate keys, Unicode smuggling, and Jinja chat templates (forwarded to `chat_template.py`), and checks section heads for disguised PE/ELF/Mach-O/ZIP/7z/RAR headers.
+- **Discovery, CLI & Hygiene Integration (`discovery.py`, `cli.py`, `pickle_archive.py`, `python_config.py`):** Registered `"strata"` in `SCANNER_REGISTRY`, added `.strata` magic/layout detection and `llm-scanner inspect` section/manifest dumping, added `.strata` to `FORMAT-EXTENSION-MASQUERADE`, and counted `"strata"` as model weights for `REPO-STUB-CODE-TRAP`.
+- **Tests (`tests/test_scanner.py`):** Added `test_strata_container_clean_tampered_trailing_slack_and_template` (27 total tests passing).
+
 ## [2.0.1] - 2026-12-28
 
 ### Security

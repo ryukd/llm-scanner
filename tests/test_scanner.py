@@ -1007,6 +1007,89 @@ class LLMScannerTestSuite(unittest.TestCase):
             rep = run_scan(root, out_dir=None, use_cache=False, scanners=["python_config"])
             self.assertNotIn("REPO-STUB-CODE-TRAP", self._rule_ids(rep))
 
+    def test_strata_container_clean_tampered_trailing_slack_and_template(self) -> None:
+        import hashlib
+
+        def _build_strata(
+            sections_data: list[tuple[int, bytes]],
+            *,
+            header_size: int = 4096,
+            slack_payload: bytes = b"",
+            trailing_bytes: bytes = b"",
+            corrupt_sha: bool = False,
+            oob_section: bool = False,
+        ) -> bytes:
+            payload_buf = bytearray()
+            entries = bytearray()
+            cur_off = header_size
+            for idx, (sec_id, data) in enumerate(sections_data):
+                sha = hashlib.sha256(data).digest()
+                if corrupt_sha and idx == 0:
+                    sha = bytes([sha[0] ^ 0xFF]) + sha[1:]
+                off = cur_off if data else 0
+                sz = len(data)
+                if oob_section and idx == 0:
+                    sz = len(data) + 999999
+                entries += struct.pack("<IIIIQQ", sec_id, 0, 0, 0, off, sz) + sha
+                payload_buf += data
+                cur_off += len(data)
+            manifest_bytes = json.dumps({"architecture": "test_strata", "format_version": "strata_v3.1"}).encode("utf-8")
+            manifest_off = cur_off
+            manifest_sha = hashlib.sha256(manifest_bytes).digest()
+            hdr = bytearray()
+            hdr += b"STRATA\x00\x01"
+            hdr += struct.pack("<IHH", 1, 0, len(sections_data))
+            hdr += struct.pack("<QQQQ", 1, 0, manifest_off, len(manifest_bytes))
+            hdr += manifest_sha
+            hdr += entries
+            pad_len = header_size - len(hdr)
+            if slack_payload:
+                hdr += slack_payload + b"\x00" * (pad_len - len(slack_payload))
+            else:
+                hdr += b"\x00" * pad_len
+            return bytes(hdr) + bytes(payload_buf) + manifest_bytes + trailing_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Clean .strata with length-prefixed JSON metadata
+            meta = json.dumps({"version": 31, "seed": 20261217}).encode("utf-8")
+            sec4 = struct.pack("<I", len(meta)) + meta + b"\x00" * 64
+            clean_p = root / "clean.strata"
+            clean_p.write_bytes(_build_strata([(0, b"\x01\x02" * 64), (4, sec4)]))
+            rep_clean = run_scan(clean_p, out_dir=None, use_cache=False)
+            self.assertEqual(rep_clean.exit_code(), 0)
+            self.assertIn("STRATA-CONTAINER-VERIFIED", self._rule_ids(rep_clean))
+            self.assertEqual(rep_clean.model_inventory[0]["layout_type"], "strata")
+
+            # 2. Tampered SHA-256 + trailing Windows PE + header slack + SSTI template in JSON
+            evil_meta = json.dumps({
+                "version": 31,
+                "chat_template": "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+            }).encode("utf-8")
+            evil_sec4 = struct.pack("<I", len(evil_meta)) + evil_meta
+            evil_p = root / "evil.strata"
+            evil_p.write_bytes(
+                _build_strata(
+                    [(0, b"\x00" * 128), (4, evil_sec4)],
+                    slack_payload=b"MZ" + b"\x00" * 62 + b"PE\x00\x00",
+                    trailing_bytes=b"MZ" + b"\x00" * 62 + b"PE\x00\x00",
+                    corrupt_sha=True,
+                )
+            )
+            rep_evil = run_scan(evil_p, out_dir=None, use_cache=False)
+            rids = self._rule_ids(rep_evil)
+            self.assertEqual(rep_evil.exit_code(), 2)
+            self.assertIn("STRATA-SECTION-SHA256-MISMATCH", rids)
+            self.assertIn("STRATA-TRAILING-BYTES", rids)
+            self.assertIn("STRATA-HEADER-SLACK-BYTES", rids)
+            self.assertIn("TEMPLATE-SSTI-DUNDER", rids)
+
+            # 3. OOB section
+            oob_p = root / "oob.strata"
+            oob_p.write_bytes(_build_strata([(0, b"\x00" * 64)], oob_section=True))
+            rep_oob = run_scan(oob_p, out_dir=None, use_cache=False, scanners=["strata"])
+            self.assertIn("STRATA-SECTION-OUT-OF-BOUNDS", self._rule_ids(rep_oob))
+
 
 if __name__ == "__main__":
     unittest.main()

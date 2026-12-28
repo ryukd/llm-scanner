@@ -4,12 +4,12 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#installation--quick-start)
-[![Version](https://img.shields.io/badge/version-2.0.1-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.1.0-informational.svg)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
 
-A standalone, **zero-execution**, pure-Python (3.12+ standard library only) security scanner for local LLMs, multi-shard model files, chat templates, and ML supply-chain artifacts across **GGUF**, **Safetensors**, **PyTorch/pickle**, **ONNX**, **Ollama**, **ExecuTorch**, **CoreML**, **Flax/JAX**, and **Hugging Face** formats.
+A standalone, **zero-execution**, pure-Python (3.12+ standard library only) security scanner for local LLMs, multi-shard model files, chat templates, and ML supply-chain artifacts across **GGUF**, **Strata** (`.strata`), **Safetensors**, **PyTorch/pickle**, **ONNX**, **Ollama**, **ExecuTorch**, **CoreML**, **Flax/JAX**, and **Hugging Face** formats.
 
-It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.0.1 release notes.
+It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.1.0 release notes.
 
 ---
 
@@ -29,12 +29,13 @@ It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`
   - **Reasoning & Agent Hijacking (`HIGH` / `SUSPICIOUS`):** Detects pre-filled static monologue inside `<think>`/`<thought>` blocks, hardcoded `<tool_call>`/`<function_call>` command/URL invocations, system-prompt suppression branches (dropping caller system content), coercive overrides, fake synthetic turns, external URLs, markdown image exfiltration (`![...](https://...)`), hardcoded IPs, unbounded recursive-macro DoS bombs, and **any non-standard hardcoded natural-language instructions** (elevated to `SUSPICIOUS` rather than buried as `INFO`/`LOW`, with verified vendor default boilerplate fingerprinted separately).
   - **Cross-Shard & Cross-Source Diffing (`SUSPICIOUS` / `HIGH`):** Flags templates embedded inside non-first shards (`2..N`) or `mmproj` projectors, and conflicting templates across GGUF files, shards, and sibling `tokenizer_config.json`/`chat_template.jinja`.
 
-### 2. Multi-Shard GGUF Structural & Parser Forensics
+### 2. Multi-Shard GGUF & Strata (`.strata`) Structural Forensics
 - Pure-Python bounds-checked **GGUF v2/v3 parser** (handles integer-overflow/malformed header counts fail-closed).
 - **2026 GGUF CVE defenses:** Detects `CVE-2026-33298` (`llama.cpp` `ggml_nbytes` 64-bit tensor dimension/offset integer overflows) and `CVE-2026-7482` ("Bleeding Llama" Ollama out-of-bounds tensor EOF reads) as `CRITICAL`.
 - **Exact GGML tensor-end math** across quantization types (`F32`/`F16`/`BF16`/`Q2_K`..`Q8_K`/`IQ1_S`..`IQ4_XS`/`TQ1_0`/`TQ2_0`/`MXFP4`) to detect **trailing-byte payloads** appended after the final tensor (*Mir2k* RAT vector) and fingerprint them for Windows PE (`MZ`/`PE`), ELF, Mach-O, ZIP, 7z, GZIP, scripts, or high-entropy blobs.
 - **Duplicate KV key detection** (ordered KV list instead of a collapsing dict) to defeat first-wins vs last-wins parser differentials across `llama.cpp`, Ollama, and Python loaders.
 - **Overlapping tensors**, **non-zero unreferenced gaps**, **split-shard consistency** (`split.no`, `split.count`), **poisoned vocabulary tokens** (`tokenizer.ggml.tokens`), and `adapter.type` / `control_vector` visibility.
+- **Strata (`.strata`) containers:** Bounds-checked `STRATA\x00\x01` header and section-table parser verifying section bounds/overlaps/duplicates, header slack padding, footer manifest SHA-256 integrity (with optional zstd decompression via Python 3.14+ stdlib `compression.zstd` or installed `zstandard`/`pyzstd`), embedded JSON duplicate keys/Unicode smuggling/chat templates, small-section SHA-256 digests (`<= 4 MiB`), disguised PE/ELF/Mach-O/archive headers, gaps, and trailing bytes.
 
 ### 3. Safetensors & Manifest Forensics
 - Bounds-checked header parsing with **duplicate JSON key detection** (`object_pairs_hook`).
