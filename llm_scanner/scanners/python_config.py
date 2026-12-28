@@ -130,6 +130,124 @@ BENIGN_URL_DOMAINS = (
     "json-schema.org",
 )
 
+YAML_UNSAFE_TAG_RE = re.compile(
+    r"(?:!!python/(?:object(?:/apply|/new)?|module|name)|tag:yaml\.org,2002:python/)",
+    re.IGNORECASE,
+)
+YAML_TARGET_RE = re.compile(r"(?m)^\s*[-*]?\s*['\"]?_target_['\"]?\s*:\s*['\"]?([A-Za-z_][A-Za-z0-9_.]*)['\"]?")
+DANGEROUS_TARGET_PREFIXES = (
+    "os.",
+    "posix.",
+    "nt.",
+    "subprocess.",
+    "builtins.",
+    "__builtin__.",
+    "yaml.unsafe_load",
+    "yaml.load",
+    "yaml.full_load",
+    "timeit.",
+    "importlib.",
+    "runpy.",
+    "pydoc.",
+    "cProfile.",
+    "profile.",
+    "pickle.",
+    "marshal.",
+    "ctypes.",
+    "cffi.",
+    "socket.",
+    "urllib.",
+    "requests.",
+    "httpx.",
+    "pip.",
+    "shutil.",
+    "pdb.",
+    "bdb.",
+    "code.",
+)
+DANGEROUS_TARGET_EXACT = {"eval", "exec", "compile", "__import__", "open", "system", "popen"}
+
+
+def _is_dangerous_target(target: str) -> bool:
+    t = target.strip()
+    return t in DANGEROUS_TARGET_EXACT or t.startswith(DANGEROUS_TARGET_PREFIXES)
+
+
+def _iter_nested_dicts(obj: Any, prefix: str = "", depth: int = 0) -> list[tuple[str, dict[str, Any]]]:
+    """Bounded recursive walk of JSON config sub-dicts (catches nested CVE-2026-5241 / _target_ hooks)."""
+    if depth > 6 or not isinstance(obj, dict):
+        return []
+    out: list[tuple[str, dict[str, Any]]] = [(prefix, obj)]
+    for k, v in obj.items():
+        if isinstance(v, dict):
+            sub_prefix = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(_iter_nested_dicts(v, sub_prefix, depth + 1))
+        elif isinstance(v, list) and len(v) <= 64:
+            for idx, item in enumerate(v):
+                if isinstance(item, dict):
+                    sub_prefix = f"{prefix}.{k}[{idx}]" if prefix else f"{k}[{idx}]"
+                    out.extend(_iter_nested_dicts(item, sub_prefix, depth + 1))
+    return out
+
+
+def scan_yaml_config_text(text: str, file_path: str, model_name: str) -> list[Finding]:
+    """Static audit for PyYAML unsafe tags and Hydra/OmegaConf/NeMo _target_ RCE (CVE-2025-23304 / 2026-22584)."""
+    findings: list[Finding] = []
+    if not text.strip():
+        return findings
+
+    uncommented = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    tag_m = YAML_UNSAFE_TAG_RE.search(uncommented)
+    if tag_m:
+        findings.append(
+            Finding(
+                rule_id="YAML-UNSAFE-TAG",
+                severity=Severity.CRITICAL,
+                category="remote_code_execution",
+                title="Unsafe PyYAML Python deserialization tag detected",
+                description="YAML config contains !!python/* object construction tag capable of RCE under yaml.load/unsafe_load.",
+                file_path=file_path,
+                model_name=model_name,
+                evidence=tag_m.group(0),
+            )
+        )
+
+    targets = [m.group(1) for m in YAML_TARGET_RE.finditer(text)]
+    if targets:
+        dangerous = [t for t in targets if _is_dangerous_target(t)]
+        if dangerous:
+            findings.append(
+                Finding(
+                    rule_id="CONFIG-HYDRA-TARGET-RCE",
+                    severity=Severity.CRITICAL,
+                    category="remote_code_execution",
+                    title="Dangerous Hydra/OmegaConf _target_ callable in model YAML config",
+                    description=(
+                        "YAML _target_ points to a dangerous execution/loader callable (CVE-2025-23304 NeMo / "
+                        "CVE-2026-22584 Uni2TS / CVE-2026-106442 Hydra instantiate RCE pattern)."
+                    ),
+                    file_path=file_path,
+                    model_name=model_name,
+                    evidence=", ".join(dict.fromkeys(dangerous))[:260],
+                )
+            )
+        else:
+            unique_t = list(dict.fromkeys(targets))
+            findings.append(
+                Finding(
+                    rule_id="CONFIG-HYDRA-TARGET-PRESENT",
+                    severity=Severity.SUSPICIOUS,
+                    category="remote_code_execution",
+                    title=f"Hydra/OmegaConf _target_ dynamic instantiation hooks ({len(unique_t)} unique)",
+                    description="Verify _target_ classes before passing untrusted model YAML configs to hydra.utils.instantiate().",
+                    file_path=file_path,
+                    model_name=model_name,
+                    evidence=", ".join(unique_t[:5])[:260],
+                )
+            )
+
+    return findings
+
 
 def _attr_chain(node: ast.AST) -> str:
     parts: list[str] = []
@@ -570,6 +688,14 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
             findings.extend(_scan_sentencepiece_protobuf(fi.path, unit.name))
             continue
 
+        if fi.path.suffix.lower() in (".yaml", ".yml") and fi.size <= 4 * 1024 * 1024:
+            try:
+                ytext = fi.path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            findings.extend(scan_yaml_config_text(ytext, str(fi.path), unit.name))
+            continue
+
         if fi.detected_type == "json" and name_lower == "tokenizer.json" and fi.size <= 64 * 1024 * 1024:
             findings.extend(_scan_tokenizer_json(fi.path, unit.name))
             continue
@@ -610,6 +736,77 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
 
             if not isinstance(data, dict):
                 continue
+
+            # Check nested dicts for CVE-2026-5241 (LightGlue nested config trust_remote_code/attn bypass) & _target_
+            nested_trust: list[str] = []
+            nested_targets_rce: list[str] = []
+            for sub_path, sub_dict in _iter_nested_dicts(data):
+                if sub_path:
+                    if sub_dict.get("trust_remote_code") is True:
+                        nested_trust.append(f"{sub_path}.trust_remote_code=true")
+                    for attn_key in ("_attn_implementation_internal", "attn_implementation"):
+                        av = sub_dict.get(attn_key)
+                        if isinstance(av, str) and av.strip().lower() not in STANDARD_ATTN_IMPLS:
+                            if "/" in av or "\\" in av or ".." in av or ":" in av or attn_key == "_attn_implementation_internal":
+                                findings.append(
+                                    Finding(
+                                        rule_id="CONFIG-CVE-2026-4372-ATTN-IMPL",
+                                        severity=Severity.CRITICAL,
+                                        category="remote_code_execution",
+                                        title=f"Nested {sub_path}.{attn_key} in {fi.path.name} (CVE-2026-4372 / CVE-2026-5241)",
+                                        description="Nested config field attempts to bypass trust_remote_code or inject kernel/code dispatch.",
+                                        file_path=str(fi.path),
+                                        model_name=unit.name,
+                                        evidence=f"{sub_path}.{attn_key}={av!r}"[:240],
+                                    )
+                                )
+                    if sub_dict.get("custom_generate"):
+                        findings.append(
+                            Finding(
+                                rule_id="CONFIG-CVE-2026-12499-CUSTOM-GENERATE",
+                                severity=Severity.CRITICAL,
+                                category="remote_code_execution",
+                                title=f"Nested custom_generate hook at {sub_path} in {fi.path.name}",
+                                description="Nested custom_generate configuration may trigger local code execution without trust_remote_code.",
+                                file_path=str(fi.path),
+                                model_name=unit.name,
+                                evidence=f"{sub_path}.custom_generate={sub_dict.get('custom_generate')!r}"[:240],
+                            )
+                        )
+                t_val = sub_dict.get("_target_")
+                if isinstance(t_val, str) and _is_dangerous_target(t_val):
+                    loc_key = f"{sub_path}._target_" if sub_path else "_target_"
+                    nested_targets_rce.append(f"{loc_key}={t_val}")
+
+            if nested_trust:
+                findings.append(
+                    Finding(
+                        rule_id="CONFIG-CVE-2026-5241-NESTED-TRUST",
+                        severity=Severity.HIGH,
+                        category="remote_code_execution",
+                        title=f"Nested trust_remote_code=true in {fi.path.name} (CVE-2026-5241 pattern)",
+                        description=(
+                            "Sub-config enables trust_remote_code=true; affected transformers paths (e.g., LightGlue) "
+                            "can execute remote code even when the caller did not opt in."
+                        ),
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence="; ".join(nested_trust[:5])[:260],
+                    )
+                )
+            if nested_targets_rce:
+                findings.append(
+                    Finding(
+                        rule_id="CONFIG-HYDRA-TARGET-RCE",
+                        severity=Severity.CRITICAL,
+                        category="remote_code_execution",
+                        title=f"Dangerous _target_ callable in {fi.path.name}",
+                        description="JSON config contains Hydra/OmegaConf _target_ pointing to a dangerous execution/loader callable.",
+                        file_path=str(fi.path),
+                        model_name=unit.name,
+                        evidence="; ".join(nested_targets_rce[:5])[:260],
+                    )
+                )
 
             # CVE-2026-4372: _attn_implementation_internal RCE even when trust_remote_code=False!
             for attn_key in ("_attn_implementation_internal", "attn_implementation"):
@@ -797,7 +994,21 @@ def scan_python_and_configs_unit(unit: ModelUnit, rules: RuleSet | None = None) 
     weight_bytes = sum(
         f.size
         for f in unit.files
-        if f.detected_type in ("gguf", "safetensors", "onnx", "tf_savedmodel", "keras_zip", "hdf5", "flax_msgpack")
+        if f.detected_type in (
+            "gguf",
+            "safetensors",
+            "onnx",
+            "tf_savedmodel",
+            "keras_zip",
+            "hdf5",
+            "flax_msgpack",
+            "pytorch_zip",
+            "zip_archive",
+            "pickle",
+            "tar_archive",
+            "executorch",
+            "coreml",
+        )
     )
     has_code_or_automap = any(
         f.rule_id in ("CUSTOM-PYTHON-PRESENT", "CONFIG-AUTOMAP-LOCAL", "CONFIG-AUTOMAP-CROSS-REPO")

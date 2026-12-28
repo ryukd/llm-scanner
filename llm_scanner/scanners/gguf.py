@@ -85,7 +85,9 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 }
 
 MAX_SANE_DIM = 1 << 40
+INT32_MAX = (1 << 31) - 1
 INT64_MAX = (1 << 63) - 1
+UINT64_MAX = (1 << 64) - 1
 
 MAX_KV_COUNT = 1_000_000
 MAX_TENSOR_COUNT = 2_000_000
@@ -140,6 +142,9 @@ class GGUFParsedFile:
     split_tensors_count: int | None = None
     upstream_repos: list[str] = field(default_factory=list)
     dim_overflow_tensors: list[str] = field(default_factory=list)
+    alignment_anomaly: str | None = None
+    total_bytes_overflow: bool = False
+    mmproj_anomalies: list[str] = field(default_factory=list)
     general_type: str = ""
     adapter_type: str = ""
 
@@ -163,7 +168,8 @@ def _read_string(fh: BinaryIO, file_size: int, max_read: int = MAX_STRING_READ) 
     if length > max_read:
         # Skip safely without allocating huge memory; report truncated sentinel
         fh.seek(length, 1)
-        raise GGUFParseError(f"Oversized GGUF string ({length} bytes > {max_read} cap)")
+        hint = " (CVE-2025-49847 int32 cast risk)" if length > INT32_MAX else ""
+        raise GGUFParseError(f"Oversized GGUF string ({length} bytes > {max_read} cap){hint}")
     raw = _read_exact(fh, length)
     return raw.decode("utf-8", errors="replace")
 
@@ -339,6 +345,8 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
         seen_counts: dict[str, int] = {}
         token_anomalies: list[str] = []
         alignment = 32
+        alignment_anomaly: str | None = None
+        mmproj_anomalies: list[str] = []
         split_no: int | None = None
         split_count: int | None = None
         split_tensors_count: int | None = None
@@ -353,8 +361,14 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
             kv_entries.append((key, val))
             seen_counts[key] = seen_counts.get(key, 0) + 1
 
-            if key == "general.alignment" and isinstance(val, int) and 1 <= val <= 1048576:
-                alignment = val
+            if key == "general.alignment":
+                if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 1048576 and (val & (val - 1)) == 0:
+                    alignment = val
+                else:
+                    alignment_anomaly = f"general.alignment={val!r} (expected power-of-two in 1..1048576)"
+            elif key.startswith(("clip.audio.", "clip.vision.")) and isinstance(val, int) and not isinstance(val, bool):
+                if val < 0 or val > INT32_MAX:
+                    mmproj_anomalies.append(f"{key}={val}")
             elif key == "split.no" and isinstance(val, int):
                 split_no = val
             elif key == "split.count" and isinstance(val, int):
@@ -378,6 +392,8 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
         tensors: list[GGUFTensorInfo] = []
         unknown_types: set[int] = set()
         dim_overflow_tensors: list[str] = []
+        total_nbytes = 0
+        total_bytes_overflow = False
         for _ in range(tensor_count):
             tname = _read_string(fh, file_size, max_read=4096)
             (n_dims,) = struct.unpack("<I", _read_exact(fh, 4))
@@ -386,8 +402,16 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
             dims = struct.unpack(f"<{n_dims}Q", _read_exact(fh, 8 * n_dims)) if n_dims else ()
             ggml_type, offset = struct.unpack("<IQ", _read_exact(fh, 12))
             type_name, nbytes = _compute_tensor_nbytes(dims, ggml_type)
-            if any(d > MAX_SANE_DIM for d in dims) or (nbytes is not None and nbytes > INT64_MAX) or offset > INT64_MAX:
+            if (
+                any(d > MAX_SANE_DIM for d in dims)
+                or (nbytes is not None and (nbytes > INT64_MAX or nbytes > UINT64_MAX - max(alignment - 1, 0)))
+                or offset > INT64_MAX
+            ):
                 dim_overflow_tensors.append(f"{tname}(dims={dims}, nbytes={nbytes}, offset={offset})")
+            if nbytes is not None:
+                total_nbytes += nbytes
+                if total_nbytes > INT64_MAX:
+                    total_bytes_overflow = True
             if nbytes is None:
                 unknown_types.add(ggml_type)
             tensors.append(
@@ -420,6 +444,9 @@ def parse_gguf_file(path: Path) -> GGUFParsedFile:
             split_tensors_count=split_tensors_count,
             upstream_repos=upstream_repos,
             dim_overflow_tensors=dim_overflow_tensors,
+            alignment_anomaly=alignment_anomaly,
+            total_bytes_overflow=total_bytes_overflow,
+            mmproj_anomalies=mmproj_anomalies,
             general_type=general_type,
             adapter_type=adapter_type,
         )
@@ -513,6 +540,53 @@ def scan_gguf_unit(
                     file_path=str(fi.path),
                     model_name=unit.name,
                     evidence="; ".join(parsed.dim_overflow_tensors[:4])[:300],
+                )
+            )
+
+        if parsed.total_bytes_overflow and not parsed.dim_overflow_tensors:
+            findings.append(
+                Finding(
+                    rule_id="GGUF-CVE-2025-53630-SIZE-OVERFLOW",
+                    severity=Severity.CRITICAL,
+                    category="parser_safety",
+                    title="Cumulative GGUF tensor size overflows 64-bit limit (CVE-2025-53630)",
+                    description=(
+                        "Combined tensor byte sizes wrap 64-bit bounds (CVE-2025-53630 / GGML_PAD wraparound "
+                        "pattern causing undersized heap allocations in gguf.cpp)."
+                    ),
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                )
+            )
+
+        if parsed.alignment_anomaly:
+            findings.append(
+                Finding(
+                    rule_id="GGUF-INVALID-ALIGNMENT",
+                    severity=Severity.HIGH,
+                    category="parser_safety",
+                    title="Malformed GGUF general.alignment value (padding wraparound risk)",
+                    description="Invalid or non-power-of-two general.alignment can break tensor offset/padding checks across loaders.",
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                    evidence=parsed.alignment_anomaly[:240],
+                )
+            )
+
+        if parsed.mmproj_anomalies:
+            findings.append(
+                Finding(
+                    rule_id="GGUF-CVE-2026-126976-MMPROJ-OVERFLOW",
+                    severity=Severity.CRITICAL,
+                    category="parser_safety",
+                    title=f"Multimodal GGUF integer overflow field(s) ({len(parsed.mmproj_anomalies)} hit(s))",
+                    description=(
+                        "Negative or >INT32_MAX clip.audio.*/clip.vision.* metadata values match the llama.cpp "
+                        "mtmd multimodal GGUF parser overflow pattern (CVE-2026-126976)."
+                    ),
+                    file_path=str(fi.path),
+                    model_name=unit.name,
+                    evidence="; ".join(parsed.mmproj_anomalies[:5])[:260],
                 )
             )
 

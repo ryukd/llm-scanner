@@ -4,12 +4,12 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#installation--quick-start)
-[![Version](https://img.shields.io/badge/version-2.0.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.1-informational.svg)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
 
 A standalone, **zero-execution**, pure-Python (3.12+ standard library only) security scanner for local LLMs, multi-shard model files, chat templates, and ML supply-chain artifacts across **GGUF**, **Safetensors**, **PyTorch/pickle**, **ONNX**, **Ollama**, **ExecuTorch**, **CoreML**, **Flax/JAX**, and **Hugging Face** formats.
 
-It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.0.0 release notes.
+It never loads model weights into PyTorch/`llama.cpp`, never runs `pickle.loads`, never evaluates Jinja2 templates, and never imports model Python files. By default it operates **100% offline** and **strictly read-only** against your model library. See [CHANGELOG.md](CHANGELOG.md) for the full v2.0.1 release notes.
 
 ---
 
@@ -174,19 +174,6 @@ When `--out <dir>` is enabled (default: `./scan_output`):
 
 ```powershell
 python -m unittest discover -s tests -v
-```
-
-### GitHub Code Scanning (SARIF) Integration
-
-```yaml
-- name: Scan model artifacts
-  run: python -m llm_scanner scan ./models --sarif report.sarif --sbom bom.cdx.json --no-cache
-  continue-on-error: true
-
-- name: Upload SARIF to GitHub Code Scanning
-  uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: report.sarif
 ```
 
 ---

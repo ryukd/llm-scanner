@@ -20,7 +20,7 @@ from typing import Any
 
 from ..models import FileInfo, Finding, ModelUnit, Severity
 from .gguf import _fingerprint_extra_bytes
-from .python_config import scan_python_source
+from .python_config import scan_python_source, scan_yaml_config_text
 
 # Modules/callables that are ALWAYS CRITICAL when referenced inside a pickle stream
 CRITICAL_PICKLE_MODULES = {
@@ -57,6 +57,18 @@ CRITICAL_PICKLE_MODULES = {
     "ensurepip",
     "distutils",
     "setuptools",
+    "cProfile",
+    "profile",
+    "pdb",
+    "bdb",
+    "doctest",
+    "timeit",
+    "pydoc",
+    "shlex",
+    "imaplib",
+    "poplib",
+    "nntplib",
+    "socketserver",
     "asyncio",
     "multiprocessing",
     "threading",
@@ -107,6 +119,7 @@ CRITICAL_PICKLE_CALLABLES = {
     ("uuid", "_get_command_stdout"),
     ("numpy.testing._private.utils", "runstring"),
     ("torch._inductor", "execWrapper"),
+    ("torch.jit.unsupported_tensor_ops", "execWrapper"),
 }
 
 # Strict allowlist of benign PyTorch / NumPy / standard container globals for weight deserialization
@@ -208,12 +221,18 @@ def _is_safe_global(module: str, name: str) -> bool:
     return any(module.startswith(pref) for pref in SAFE_PICKLE_MODULE_PREFIXES)
 
 
+PROTO0_PICKLE_RE = re.compile(
+    rb"^(?:c|\(?i)[A-Za-z_][A-Za-z0-9_.]*\r?\n[A-Za-z_][A-Za-z0-9_]*\r?\n"
+    rb"(?:p\d+\r?\n|q.|[()NRt}\]]|S['\"]|I-?\d+\r?\n|V[^\r\n]*\r?\n|\x85|\x86|\x87|\x88|\x89|\x94|\x8c)"
+)
+
+
 def _looks_like_pickle_bytes(data: bytes) -> bool:
     if len(data) < 2:
         return False
     if data[0] == 0x80 and data[1] in (2, 3, 4, 5):
         return True
-    return data.startswith((b"cos\n", b"cposix\n", b"cnt\n", b"cbuiltins\n", b"ctorch\n", b"(dp0", b"(lp0"))
+    return data.startswith((b"(dp0", b"(lp0", b"}q\x00", b"]q\x00")) or bool(PROTO0_PICKLE_RE.match(data[:256]))
 
 
 def _pop_to_mark(stack: list[Any]) -> list[Any]:
@@ -646,6 +665,14 @@ def _inspect_decompressed_payload(
                         elif member.name.lower().endswith(".py"):
                             findings.extend(
                                 scan_python_source(
+                                    mbytes.decode("utf-8", errors="replace"),
+                                    f"{file_path}::{label}::{member.name}",
+                                    model_name,
+                                )
+                            )
+                        elif member.name.lower().endswith((".yaml", ".yml")):
+                            findings.extend(
+                                scan_yaml_config_text(
                                     mbytes.decode("utf-8", errors="replace"),
                                     f"{file_path}::{label}::{member.name}",
                                     model_name,
@@ -1280,6 +1307,22 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                                     evidence=member.name,
                                 )
                             )
+                        if (member.issym() or member.islnk()) and (
+                            member.linkname.startswith(("/", "\\"))
+                            or ".." in member.linkname.replace("\\", "/").split("/")
+                        ):
+                            findings.append(
+                                Finding(
+                                    rule_id="TAR-LINK-TRAVERSAL",
+                                    severity=Severity.CRITICAL,
+                                    category="path_traversal",
+                                    title=f"Escaping symlink/hardlink '{member.name}' -> '{member.linkname}' in TAR",
+                                    description="Archive link points outside the extraction directory (TAR-slip).",
+                                    file_path=str(fi.path),
+                                    model_name=unit.name,
+                                    evidence=f"{member.name} -> {member.linkname}"[:240],
+                                )
+                            )
                         if member.isfile() and member.size <= MAX_PICKLE_SCAN_BYTES:
                             ml = member.name.lower()
                             extracted = tf.extractfile(member)
@@ -1293,6 +1336,14 @@ def scan_pickle_and_archives_unit(unit: ModelUnit) -> list[Finding]:
                             elif ml.endswith(".py"):
                                 findings.extend(
                                     scan_python_source(
+                                        mbytes.decode("utf-8", errors="replace"),
+                                        file_path=f"{fi.path}::{member.name}",
+                                        model_name=unit.name,
+                                    )
+                                )
+                            elif ml.endswith((".yaml", ".yml")):
+                                findings.extend(
+                                    scan_yaml_config_text(
                                         mbytes.decode("utf-8", errors="replace"),
                                         file_path=f"{fi.path}::{member.name}",
                                         model_name=unit.name,

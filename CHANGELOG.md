@@ -2,6 +2,23 @@
 
 All notable changes to `llm-scanner` are documented in this file.
 
+## [2.0.1] - 2026-12-28
+
+### Security
+- **GGUF Overflow & Padding Fixes (`gguf.py`):** Added cumulative 64-bit tensor-size overflow detection (`CVE-2025-53630` / `GGML_PAD` wraparound), invalid/non-power-of-two `general.alignment` detection (`GGUF-INVALID-ALIGNMENT` instead of silent fallback), multimodal `clip.audio.*`/`clip.vision.*` integer overflow detection (`CVE-2026-126976`), and `CVE-2025-49847` oversized string hint.
+- **Picklescan 2025–2026 Bypass Globals (`pickle_archive.py`):** Escalated `cProfile`, `profile`, `pdb`, `bdb`, `doctest`, `timeit`, `pydoc`, `shlex`, `imaplib`, `poplib`, `nntplib`, `socketserver`, and `torch.jit.unsupported_tensor_ops.execWrapper` (`CVE-2025-71347`, `CVE-2025-71370`, `CVE-2025-71378`, `CVE-2026-53873`, `CVE-2026-56315`) to `CRITICAL`.
+- **YAML / Hydra `_target_` & TAR Archives (`python_config.py`, `pickle_archive.py`):** Added static scanning for PyYAML `!!python/*` tags (`YAML-UNSAFE-TAG`), Hydra/OmegaConf/NeMo/Uni2TS `_target_` hooks (`CVE-2025-23304`, `CVE-2026-22584`, `CVE-2026-106442`), TAR-embedded `.yaml`/`.yml` configs (including `.nemo` archives), and escaping TAR symlink/hardlink targets (`TAR-LINK-TRAVERSAL`).
+- **Nested HF Config Bypass (`python_config.py`):** Recursively scans nested `config.json` sub-dicts (depth <= 6) for `trust_remote_code: true` (`CVE-2026-5241` LightGlue pattern), `_attn_implementation_internal`, `custom_generate`, and dangerous `_target_` entries.
+
+### Fixed
+- **Protocol 0/1 Pickle Detection Bypass (`discovery.py`, `pickle_archive.py`):** Previously `_looks_like_pickle` only recognized 5 hardcoded module prefixes (`os`, `posix`, `nt`, `builtins`, `torch`), causing raw protocol 0/1 pickles importing other modules (e.g., `csubprocess\nPopen\n`, `ccProfile\nrun\n`, `cimaplib\nIMAP4\n`, or `INST` opcodes) to be skipped completely. Replaced with a strict `PROTO0_PICKLE_RE` matching any `GLOBAL`/`INST` module+attribute header followed by a valid pickle opcode (avoiding false positives on plain text like `cargo\ntest\n`).
+- **YAML Comment False Positive (`python_config.py`):** Ignored full-line `#` comments when checking for `!!python/*` tags in YAML configs.
+- **Stub-Repo False Positive (`python_config.py`):** Included `pytorch_zip`, `zip_archive`, `pickle`, `tar_archive`, `executorch`, and `coreml` in `weight_bytes` so PyTorch `.bin`/`.pt` repos with `config.json` + custom Python are not falsely flagged as `REPO-STUB-CODE-TRAP`.
+- **Docs (`README.md`):** Removed the incomplete optional GitHub Code Scanning YAML snippet.
+
+### Tests
+- Added 4 regression tests (26 total) covering the new GGUF, pickle, YAML/TAR, nested config, and stub-repo fixes, plus plain-text/comment edge cases.
+
 ## [2.0.0] - 2026-12-26
 
 ### Security

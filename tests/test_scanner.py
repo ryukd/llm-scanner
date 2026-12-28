@@ -10,6 +10,7 @@ import random
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -900,6 +901,111 @@ class LLMScannerTestSuite(unittest.TestCase):
             self.assertEqual(p_insp.returncode, 0, p_insp.stderr)
             self.assertIn("GGUF Version:  v3", p_insp.stdout)
             self.assertIn("tokenizer.chat_template", p_insp.stdout)
+
+    def test_2026_gguf_alignment_mmproj_and_cumulative_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Non-power-of-two general.alignment + clip.audio overflow (CVE-2026-126976)
+            bad_gguf = build_synthetic_gguf(
+                kv_pairs=[
+                    ("general.alignment", 4, 3),
+                    ("clip.audio.num_mel_bins", 4, 0x80000001),
+                ],
+                tensors=[("t", (4,), 0, b"\x00" * 16)],
+            )
+            (root / "mmproj_bad.gguf").write_bytes(bad_gguf)
+            rep = run_scan(root, out_dir=None, use_cache=False, scanners=["gguf"])
+            rids = self._rule_ids(rep)
+            self.assertIn("GGUF-INVALID-ALIGNMENT", rids)
+            self.assertIn("GGUF-CVE-2026-126976-MMPROJ-OVERFLOW", rids)
+
+            # Cumulative tensor byte sum > INT64_MAX (CVE-2025-53630) with each tensor individually <= INT64_MAX
+            buf = bytearray()
+            buf += b"GGUF" + struct.pack("<IQQ", 3, 2, 0)
+            for idx in range(2):
+                name = f"t{idx}".encode("ascii")
+                buf += struct.pack("<Q", len(name)) + name
+                # F32 (type 0, 4 bytes): 2^30 * 2^30 = 2^60 elems -> 2^62 bytes (< INT64_MAX), sum = 2^63 > INT64_MAX
+                buf += struct.pack("<IQQ", 2, 1 << 30, 1 << 30)
+                buf += struct.pack("<IQ", 0, 0)
+            buf += b"\x00" * 64
+            (root / "cum_overflow.gguf").write_bytes(bytes(buf))
+            rep2 = run_scan(root / "cum_overflow.gguf", out_dir=None, use_cache=False, scanners=["gguf"])
+            self.assertIn("GGUF-CVE-2025-53630-SIZE-OVERFLOW", self._rule_ids(rep2))
+
+    def test_picklescan_2025_2026_critical_globals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, payload in enumerate((
+                b"ccProfile\nrun\n(S'id'\ntR.",
+                b"cimaplib\nIMAP4\n(S'127.0.0.1'\ntR.",
+                b"ctorch.jit.unsupported_tensor_ops\nexecWrapper\n(S'pass'\ntR.",
+            )):
+                p = root / f"bypass_{idx}.pkl"
+                p.write_bytes(payload)
+                rep = run_scan(p, out_dir=None, use_cache=False)
+                crits = [f for f in rep.findings if f.severity == Severity.CRITICAL]
+                self.assertTrue(crits, f"Expected CRITICAL for {payload!r}, got {rep.findings}")
+
+            # Plain text starting with 'c' / 'i' must not match PROTO0_PICKLE_RE
+            from llm_scanner.discovery import _looks_like_pickle
+            self.assertFalse(_looks_like_pickle(b"cargo\ntest\n"))
+            self.assertFalse(_looks_like_pickle(b"info\nhello\nworld\n"))
+            from llm_scanner.scanners.python_config import scan_yaml_config_text
+            self.assertEqual(scan_yaml_config_text("# !!python/object/apply:os.system\nkey: val\n", "c.yaml", "m"), [])
+
+    def test_yaml_hydra_nemo_tar_and_nested_config_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Standalone YAML with PyYAML unsafe tag + Hydra _target_ RCE
+            (root / "model_config.yaml").write_text(
+                "evil: !!python/object/apply:os.system ['id']\n"
+                "model:\n"
+                "  _target_: os.system\n",
+                encoding="utf-8",
+            )
+            # .nemo TAR archive containing malicious model_config.yaml and escaping symlink
+            tar_path = root / "bad.nemo"
+            yaml_bytes = b"model:\n  _target_: subprocess.Popen\n"
+            with tarfile.open(tar_path, "w") as tf:
+                ti = tarfile.TarInfo("model_config.yaml")
+                ti.size = len(yaml_bytes)
+                tf.addfile(ti, io.BytesIO(yaml_bytes))
+                sym = tarfile.TarInfo("escape")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "../../etc/passwd"
+                tf.addfile(sym)
+
+            # Nested config.json (CVE-2026-5241 LightGlue nested bypass + JSON _target_)
+            (root / "config.json").write_text(
+                json.dumps({
+                    "vision_config": {
+                        "trust_remote_code": True,
+                        "_attn_implementation_internal": "attacker/evil-kernel",
+                    },
+                    "decoder": {"_target_": "yaml.unsafe_load"},
+                }),
+                encoding="utf-8",
+            )
+
+            rep = run_scan(root, out_dir=None, use_cache=False)
+            rids = self._rule_ids(rep)
+            self.assertIn("YAML-UNSAFE-TAG", rids)
+            self.assertIn("CONFIG-HYDRA-TARGET-RCE", rids)
+            self.assertIn("TAR-LINK-TRAVERSAL", rids)
+            self.assertIn("CONFIG-CVE-2026-5241-NESTED-TRUST", rids)
+            self.assertIn("CONFIG-CVE-2026-4372-ATTN-IMPL", rids)
+
+    def test_pytorch_zip_with_custom_py_not_flagged_as_weightless_stub(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config.json").write_text(json.dumps({"model_type": "demo"}), encoding="utf-8")
+            (root / "modeling_demo.py").write_text("def forward(x):\n    return x\n", encoding="utf-8")
+            with zipfile.ZipFile(root / "pytorch_model.bin", "w") as zf:
+                zf.writestr("archive/data.pkl", pickle.dumps({"w": 1}, protocol=4))
+                zf.writestr("archive/data/0", b"\x00" * 32)
+            rep = run_scan(root, out_dir=None, use_cache=False, scanners=["python_config"])
+            self.assertNotIn("REPO-STUB-CODE-TRAP", self._rule_ids(rep))
 
 
 if __name__ == "__main__":

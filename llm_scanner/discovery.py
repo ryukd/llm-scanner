@@ -110,14 +110,20 @@ def _looks_like_safetensors(header: bytes, size: int) -> bool:
     return rest.startswith(b"{")
 
 
+PROTO0_PICKLE_RE = re.compile(
+    rb"^(?:c|\(?i)[A-Za-z_][A-Za-z0-9_.]*\r?\n[A-Za-z_][A-Za-z0-9_]*\r?\n"
+    rb"(?:p\d+\r?\n|q.|[()NRt}\]]|S['\"]|I-?\d+\r?\n|V[^\r\n]*\r?\n|\x85|\x86|\x87|\x88|\x89|\x94|\x8c)"
+)
+
+
 def _looks_like_pickle(header: bytes) -> bool:
     if len(header) < 2:
         return False
     # Pickle proto 2..5: \x80\x02 .. \x80\x05
     if header[0] == 0x80 and header[1] in (2, 3, 4, 5):
         return True
-    # Proto 0/1 common starts: (c, }, ], (, cos\n, cposix\n, cnt\n, cbuiltins\n, ctorch\n
-    if header.startswith((b"cos\n", b"cposix\n", b"cnt\n", b"cbuiltins\n", b"ctorch\n", b"(dp0", b"(lp0")):
+    # Proto 0/1: GLOBAL ('c') / INST ('i') for ANY module, plus common dict/list starts
+    if header.startswith((b"(dp0", b"(lp0", b"}q\x00", b"]q\x00")) or PROTO0_PICKLE_RE.match(header):
         return True
     return False
 
